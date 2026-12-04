@@ -51,3 +51,17 @@ nonstationary_only_optimal: false
 tile_size: 8
 
 path_width: 3
+
+# Trail action: doubles the action space (8 actions). Actions 4-7 move like
+# 0-3 and also leave a trail drawn like the VISITED_CELLS dynamic path.
+# The trail persists across episodes. Settings mirror nonstationary_*.
+trail_action: false
+trail_inclusion_pixels: 8 # pixels sampled per marked move (max tile_size)
+trail_max_count: 1
+trail_visitations_before_appearance: 1
+trail_steps_before_visible: 0
+trail_decay_pixels: 300
+trail_decay_chance: .25
+# Debugging: "unmarked" = only plain moves, "marked" = only marked moves
+# (the agent then has 4 actions). "all" = all 8 actions.
+trail_action_subset: all

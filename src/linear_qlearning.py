@@ -23,6 +23,7 @@ import pyarrow.parquet as pq
 
 from main_dqn import _get_metric_series, _get_last_metric_value
 from env import PathMode
+from env import trail_settings_from_cfg
 from wrappers import PartialAndTotalRecordVideo
 
 register(
@@ -945,6 +946,9 @@ def main(cfg):
 
     path_components = [
         cfg.parquet_folder,
+        *(["trail_action_True"] if cfg.trail_action else []),
+        # Debug runs with only plain or only marked moves get their own folder.
+        *([f"trail_action_subset_{cfg.trail_action_subset}"] if cfg.trail_action and cfg.trail_action_subset != "all" else []),
         f"agent_name_{cfg.agent_name}",
         f"path_mode_{path_mode_str}",
         f"step_size_{step_size_str}",
@@ -1003,6 +1007,7 @@ def main(cfg):
         show_optimal_path=cfg.render_options.show_optimal_path,
         path_mode=cfg.path_mode,
         show_landmarks=cfg.show_landmarks,
+        **trail_settings_from_cfg(cfg),
         nonstationary_path_decay_pixels=cfg.nonstationary_path_decay_pixels,
         nonstationary_path_inclusion_pixels=cfg.nonstationary_path_inclusion_pixels,
         nonstationary_path_decay_chance=cfg.nonstationary_path_decay_chance,

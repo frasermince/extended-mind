@@ -502,6 +502,28 @@ class Actions(IntEnum):
     forward = 1
     right = 2
     backward = 3
+    # Marked moves (only when trail_action=True): move like 0-3 and leave a trail.
+    left_mark = 4
+    forward_mark = 5
+    right_mark = 6
+    backward_mark = 7
+
+
+# Trail env kwargs; each mirrors a nonstationary_* setting of the dynamic path.
+TRAIL_SETTING_NAMES = (
+    "trail_action",
+    "trail_inclusion_pixels",
+    "trail_max_count",
+    "trail_visitations_before_appearance",
+    "trail_steps_before_visible",
+    "trail_decay_pixels",
+    "trail_decay_chance",
+    "trail_action_subset",
+)
+
+
+def trail_settings_from_cfg(cfg):
+    return {k: cfg[k] for k in TRAIL_SETTING_NAMES}
 
 
 class PathMode(StrEnum):
@@ -529,6 +551,7 @@ class SaltAndPepper(MiniGridEnv):
     | 1   | forward      | Move forward  |
     | 2   | right        | Move right    |
     | 3   | backward     | Move backward |
+    | 4-7 | *_mark       | Move like 0-3 and leave a trail (trail_action=True) |
 
     ## Observation Encoding
 
@@ -573,6 +596,14 @@ class SaltAndPepper(MiniGridEnv):
         nonstationary_max_path_count: int = 1,
         tile_size: int = TILE_PIXELS,
         path_width: int = 3,
+        trail_action: bool = False,
+        trail_inclusion_pixels: int = 8,
+        trail_max_count: int = 1,
+        trail_visitations_before_appearance: int = 1,
+        trail_steps_before_visible: int = 0,
+        trail_decay_pixels: int = 300,
+        trail_decay_chance: float = 0.25,
+        trail_action_subset: str = "all",
         **kwargs,
     ):
         self.seed = kwargs.pop("seed", None)
@@ -593,6 +624,24 @@ class SaltAndPepper(MiniGridEnv):
         self.nonstationary_only_optimal = nonstationary_only_optimal
         self.nonstationary_max_path_count = nonstationary_max_path_count
         self.tile_size = tile_size
+        self.trail_action = trail_action
+        self.trail_inclusion_pixels = trail_inclusion_pixels
+        self.trail_max_count = trail_max_count
+        self.trail_visitations_before_appearance = trail_visitations_before_appearance
+        self.trail_steps_before_visible = trail_steps_before_visible
+        self.trail_decay_pixels = trail_decay_pixels
+        self.trail_decay_chance = trail_decay_chance
+        # Debugging: "unmarked" or "marked" gives the agent only 4 actions (0-3),
+        # which are plain or marked moves respectively. "all" gives all 8.
+        if trail_action_subset not in ("all", "unmarked", "marked"):
+            raise ValueError(f"Unknown trail_action_subset: {trail_action_subset}")
+        self.trail_action_subset = trail_action_subset
+        # Trail counts and visible pixels; never reset, so the trail persists
+        # across episodes.
+        self.trail = Counter()
+        self.trail_pixels = set()
+        self._trail_only_pixels = set()  # trail pixels we added to path_pixels
+        self._merged_path_pixels = None
         mission_space = MissionSpace(mission_func=self._gen_mission)
 
         if max_steps is None:
@@ -641,6 +690,10 @@ class SaltAndPepper(MiniGridEnv):
             dtype="uint8",
         )
         self.action_space = gym.spaces.Discrete(4)
+        if trail_action:
+            self.action_space = gym.spaces.Discrete(8)
+        if trail_action and trail_action_subset != "all":
+            self.action_space = gym.spaces.Discrete(4)
         self.observation_space = gym.spaces.Dict(
             {
                 "image": image_observation_space,
@@ -867,6 +920,9 @@ class SaltAndPepper(MiniGridEnv):
                     }  # path pixel coords with count > 5
             else:
                 self.grid.path_pixels = set(self.path.keys())
+
+        if self.trail_action:
+            self.refresh_trail_pixels()
 
     def render_path_visualizations(self):
         """Render both full and partial views with path visualization"""
@@ -1101,6 +1157,56 @@ class SaltAndPepper(MiniGridEnv):
             index = self.cell_visitation_indices_stack.pop(0)
             self.cell_visitation[index[0], index[1], index[2]] -= 1
 
+    def update_trail(self, agent_pos, move):
+        """Deposit trail pixels for a marked move, like update_path does for the
+        dynamic path (1-pixel line from the cell centre to the next cell)."""
+        self.decay_trail()  # decay before depositing, as update_path does
+        x, y = agent_pos
+        cx = x * self.tile_size + self.tile_size // 2
+        cy = y * self.tile_size + self.tile_size // 2
+        back, ahead = np.arange(-self.tile_size, 0), np.arange(0, self.tile_size)
+        segment = {
+            0: [(cx + d, cy) for d in back],  # left
+            1: [(cx, cy + d) for d in back],  # up
+            2: [(cx + d, cy) for d in ahead],  # right
+            3: [(cx, cy + d) for d in ahead],  # down
+        }[move]
+        n = min(self.trail_inclusion_pixels, len(segment))
+        for i in self.np_random.choice(len(segment), n, replace=False):
+            pixel = (int(segment[i][0]), int(segment[i][1]))
+            self.trail[pixel] = min(self.trail[pixel] + 1, self.trail_max_count)
+
+    def decay_trail(self):
+        """Randomly decrement trail counts, exactly like the dynamic path decay
+        (same random draws, so a marked-only agent matches VISITED_CELLS)."""
+        if self.np_random.random() < self.trail_decay_chance:
+            ejection_indices = self.np_random.choice(
+                len(self.possible_pixels), self.trail_decay_pixels, replace=False
+            )
+            for i in ejection_indices:
+                pixel = self.possible_pixels[i]
+                if pixel in self.trail:
+                    self.trail[pixel] -= 1
+            self.trail = +self.trail  # Remove zero and negative counts
+
+    def refresh_trail_pixels(self):
+        """Merge the visible trail into grid.path_pixels so it renders like the path."""
+        if self.global_step_count > self.trail_steps_before_visible:
+            self.trail_pixels = {
+                k
+                for k, v in self.trail.items()
+                if v >= self.trail_visitations_before_appearance
+            }
+        else:
+            self.trail_pixels = set()
+        base = self.grid.path_pixels
+        if base is self._merged_path_pixels:
+            # Not reassigned since our last merge: strip the trail we added.
+            base = base - self._trail_only_pixels
+        self._trail_only_pixels = self.trail_pixels - base
+        self._merged_path_pixels = base | self.trail_pixels
+        self.grid.path_pixels = self._merged_path_pixels
+
     def step(
         self, action: ActType
     ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
@@ -1117,6 +1223,17 @@ class SaltAndPepper(MiniGridEnv):
             self.actions.forward: (0, -1),
             self.actions.backward: (0, 1),
         }
+
+        # Trail: actions 4-7 are marked versions of moves 0-3. Convert to the
+        # plain move so the original movement code below handles it.
+        if self.trail_action:
+            action = int(np.asarray(action).item())
+            if not 0 <= action < self.action_space.n:
+                raise ValueError(f"Unknown action: {action}")
+            if self.trail_action_subset == "marked":
+                action += 4
+            marked, action = action >= 4, np.int64(action % 4)
+            pos_before_move = tuple(self.agent_pos)
 
         if action.item() in action_deltas:
             dx, dy = action_deltas[action.item()]
@@ -1142,6 +1259,12 @@ class SaltAndPepper(MiniGridEnv):
         #     import pdb
 
         #     pdb.set_trace()
+
+        if self.trail_action:
+            # A marked move that succeeded leaves the trail from where it started.
+            if marked and tuple(self.agent_pos) != pos_before_move:
+                self.update_trail(pos_before_move, action.item())
+            self.refresh_trail_pixels()
 
         if self.step_count >= self.max_steps:
             truncated = True
