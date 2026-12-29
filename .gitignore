@@ -1,2 +1,9 @@
 videos/
 runs/
+.venv/
+__pycache__/
+data/
+deep_plots_final/
+linear_plots_final/
+
+

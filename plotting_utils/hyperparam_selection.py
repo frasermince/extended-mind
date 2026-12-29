@@ -1,6 +1,9 @@
+import argparse
 import os
 import re
 import gc
+import shutil
+import tempfile
 import time
 import duckdb
 import json
@@ -252,6 +255,70 @@ def _build_confirmation_extra_where(
     return f"{seed_clause} AND ({combo_clause})"
 
 
+def _discover_linear_combos(
+    base: str,
+    glob_path: str,
+    recursive_glob: str,
+    where_extra_sql: str,
+    extra_where: str | None,
+) -> tuple[list[tuple[float, int]], dict[tuple[float, int], list[str]]]:
+    """Discover (lr, edge_dim) combos, pruning to leaf dirs when partitioned as
+    `step_size_<LR>/agent_pixel_view_edge_dim_<DIM>`."""
+    combo_to_globs: dict[tuple[float, int], list[str]] = {}
+    step_size_dirs = sorted(glob.glob(os.path.join(base, "step_size_*")))
+    for ss_dir in step_size_dirs:
+        m_lr = re.match(r"step_size_([0-9.eE+-]+)$", os.path.basename(ss_dir))
+        if not m_lr:
+            continue
+        lr_val = float(m_lr.group(1))
+        for dim_dir in sorted(
+            glob.glob(os.path.join(ss_dir, "agent_pixel_view_edge_dim_*"))
+        ):
+            m_dim = re.match(
+                r"agent_pixel_view_edge_dim_(\d+)$", os.path.basename(dim_dir)
+            )
+            if not m_dim:
+                continue
+            dim_val = int(m_dim.group(1))
+            leaf_glob = os.path.join(dim_dir.replace("'", "''"), recursive_glob)
+            combo_to_globs.setdefault((lr_val, dim_val), []).append(leaf_glob)
+
+    if combo_to_globs:
+        combos = sorted(combo_to_globs.keys())
+        if extra_where:
+            allowed_pairs = {
+                (float(m.group(1)), int(m.group(2)))
+                for m in re.finditer(
+                    r"CAST\(step_size AS DOUBLE\)\s*=\s*([0-9.eE+-]+)\s+AND\s+CAST\(agent_pixel_view_edge_dim AS INTEGER\)\s*=\s*(\d+)",
+                    extra_where,
+                )
+            }
+            if allowed_pairs:
+                combos = [c for c in combos if c in allowed_pairs]
+        print(
+            f"Discovered {len(combos)} (lr, dim) combinations via directory partitioning"
+        )
+        return combos, combo_to_globs
+
+    con = duckdb.connect()
+    con.execute("SET preserve_insertion_order = false")
+    print(
+        "Discovering unique (learning_rate, agent_pixel_view_edge_dim) combinations..."
+    )
+    combo_query = f"""
+        SELECT DISTINCT
+            CAST(step_size AS DOUBLE) AS learning_rate,
+            CAST(agent_pixel_view_edge_dim AS INTEGER) AS agent_pixel_view_edge_dim
+        FROM read_parquet('{glob_path}')
+        WHERE metric = 'reward_per_timestep'{where_extra_sql}
+        ORDER BY learning_rate, agent_pixel_view_edge_dim
+    """
+    combos = con.execute(combo_query).fetchall()
+    print(f"Found {len(combos)} unique (lr, dim) combinations")
+    con.close()
+    return combos, {}
+
+
 def aggregate_runs_linear_duckdb(
     outputs_root: str,
     jsonl_path: str,
@@ -260,6 +327,8 @@ def aggregate_runs_linear_duckdb(
     step_subsample: int = 10,
     extra_where: str | None = None,
     start_from_combo: int = 0,  # Skip to this combo index (0-based) for debugging
+    threads: int = 4,
+    memory_limit: str = "12GB",
 ):
     """Aggregate Parquet logs with DuckDB using pushdown and vectorized ops.
 
@@ -288,24 +357,9 @@ def aggregate_runs_linear_duckdb(
 
     where_extra_sql = f" AND ({extra_where})" if extra_where else ""
 
-    # First, get unique (learning_rate, agent_pixel_view_edge_dim) combinations
-    con = duckdb.connect()
-    con.execute("SET preserve_insertion_order = false")
-
-    print(
-        "Discovering unique (learning_rate, agent_pixel_view_edge_dim) combinations..."
+    combos, combo_to_globs = _discover_linear_combos(
+        base, glob_path, recursive_glob, where_extra_sql, extra_where
     )
-    combo_query = f"""
-        SELECT DISTINCT 
-            CAST(step_size AS DOUBLE) AS learning_rate,
-            CAST(agent_pixel_view_edge_dim AS INTEGER) AS agent_pixel_view_edge_dim
-        FROM read_parquet('{glob_path}')
-        WHERE metric = 'reward_per_timestep'{where_extra_sql}
-        ORDER BY learning_rate, agent_pixel_view_edge_dim
-    """
-    combos = con.execute(combo_query).fetchall()
-    print(f"Found {len(combos)} unique (lr, dim) combinations")
-    con.close()
 
     def print_memory():
         """Print current memory usage (if psutil available)."""
@@ -324,12 +378,13 @@ def aggregate_runs_linear_duckdb(
             os.path.dirname(__file__),
             "linear_beyond_basic_paths_aggregation_progress.jsonl",
         )
+    os.makedirs(os.path.dirname(os.path.abspath(jsonl_path)), exist_ok=True)
     print(f"Using results file: {jsonl_path}")
 
     # Load already-processed combinations from existing file
     # Use regex to extract keys WITHOUT parsing full JSON (saves massive memory)
     lr_pattern = re.compile(r'"learning_rate":\s*([0-9.eE+-]+)')
-    dim_pattern = re.compile(r'"agent_pixel_view_edge_dim":\s*(\d+)')
+    dim_pattern = re.compile(r'"(?:edge_dim|agent_pixel_view_edge_dim)":\s*(\d+)')
 
     processed_combos = set()
     if os.path.exists(jsonl_path):
@@ -349,12 +404,9 @@ def aggregate_runs_linear_duckdb(
         print_memory()
 
     # Open in append mode so we don't lose previous progress
-    total_rows = len(processed_combos) * 125  # Approximate rows from prior runs
+    total_rows = len(processed_combos)
 
-    # Force cleanup before starting the main loop
-    print("Cleaning up before main loop...")
     gc.collect()
-    time.sleep(1)
     print_memory()
 
     with open(jsonl_path, "a", encoding="utf-8") as jsonl_file:
@@ -380,7 +432,17 @@ def aggregate_runs_linear_duckdb(
             print_memory()
             print(f"Processing...", flush=True)
 
-            # Query for this (lr, dim, decay_pixels) combination
+            # Query for this (lr, dim) combination — prune to its leaf directory when available
+            if combo_to_globs and (lr, dim) in combo_to_globs:
+                leaf_globs = combo_to_globs[(lr, dim)]
+                if len(leaf_globs) == 1:
+                    parquet_source = f"read_parquet('{leaf_globs[0]}')"
+                else:
+                    list_sql = ", ".join(f"'{g}'" for g in leaf_globs)
+                    parquet_source = f"read_parquet([{list_sql}])"
+            else:
+                parquet_source = f"read_parquet('{glob_path}')"
+
             query = f"""
         WITH base AS (
             SELECT
@@ -391,7 +453,7 @@ def aggregate_runs_linear_duckdb(
                 CAST(seed AS INTEGER) AS seed,
                 CAST(step AS BIGINT) AS step,
                 CAST(value AS DOUBLE) AS value
-            FROM read_parquet('{glob_path}')
+            FROM {parquet_source}
                 WHERE metric = 'reward_per_timestep'
                   AND CAST(step_size AS DOUBLE) = {lr}
                   AND CAST(agent_pixel_view_edge_dim AS INTEGER) = {dim}
@@ -400,7 +462,9 @@ def aggregate_runs_linear_duckdb(
         per_seed_auc AS (
             SELECT
                 agent_pixel_view_edge_dim, learning_rate, optimal_path, path_mode, seed,
-                SUM(value) AS auc
+                SUM(value) AS auc,
+                COUNT(*) AS n_steps,
+                COUNT(DISTINCT step) AS n_unique_steps
             FROM base
                 GROUP BY 1,2,3,4,5
         ),
@@ -419,17 +483,13 @@ def aggregate_runs_linear_duckdb(
             SELECT * FROM per_seed_cum
             WHERE MOD(step, {int(step_subsample)}) = 0
         ),
-        curves AS (
+        curves_sub AS (
             SELECT
                 agent_pixel_view_edge_dim, learning_rate, optimal_path, path_mode, step,
                 AVG(cum_avg) AS mean_curve,
                 STDDEV_SAMP(cum_avg) / NULLIF(SQRT(COUNT(*)), 0) AS sem_curve
-            FROM per_seed_cum
+            FROM per_seed_cum_sub
             GROUP BY 1,2,3,4,5
-        ),
-        curves_sub AS (
-            SELECT * FROM curves
-            WHERE MOD(step, {int(step_subsample)}) = 0
         ),
         per_seed_curve_arrays AS (
             SELECT
@@ -457,10 +517,12 @@ def aggregate_runs_linear_duckdb(
         ),
         auc_group AS (
             SELECT
-                    agent_pixel_view_edge_dim, learning_rate, optimal_path, path_mode,
+                agent_pixel_view_edge_dim, learning_rate, optimal_path, path_mode,
                 AVG(auc) AS total_rewards_mean,
                 STDDEV_SAMP(auc) / NULLIF(SQRT(COUNT(*)), 0) AS total_rewards_standard_error,
-                array_agg(auc ORDER BY seed) AS total_rewards_individual_seeds
+                array_agg(auc ORDER BY seed) AS total_rewards_individual_seeds,
+                COUNT(*) AS n_seeds,
+                SUM(CASE WHEN n_steps != n_unique_steps THEN 1 ELSE 0 END) AS dup_step_seeds
             FROM per_seed_auc
                 GROUP BY 1,2,3,4
         )
@@ -475,6 +537,8 @@ def aggregate_runs_linear_duckdb(
             a.total_rewards_mean,
             a.total_rewards_standard_error,
             a.total_rewards_individual_seeds,
+            a.n_seeds,
+            a.dup_step_seeds,
             pcm.average_reward_curve,
             ca.average_reward_curve_standard_error
         FROM curve_arrays ca
@@ -483,28 +547,14 @@ def aggregate_runs_linear_duckdb(
                 ORDER BY 1,2,4,5
             """
 
-            # Force GC and cleanup before starting a new query
-            gc.collect()
-            time.sleep(2)  # Give OS time to reclaim memory
-
-            # Clean up DuckDB temp files from previous iterations
-            duckdb_temp = "/tmp/duckdb_temp"
-            if os.path.exists(duckdb_temp):
-                import shutil
-
-                shutil.rmtree(duckdb_temp, ignore_errors=True)
-            os.makedirs(duckdb_temp, exist_ok=True)
+            duckdb_temp = tempfile.mkdtemp(prefix="duckdb_temp_")
 
             con = duckdb.connect()
             con.execute("SET preserve_insertion_order = false")
-            con.execute("SET threads = 1")  # Single thread to minimize memory
-            con.execute(
-                "SET memory_limit = '24GB'"
-            )  # Conservative - force early disk spill
-            con.execute("SET temp_directory = '/tmp/duckdb_temp'")
+            con.execute(f"SET threads = {int(threads)}")
+            con.execute(f"SET memory_limit = '{memory_limit}'")
+            con.execute(f"SET temp_directory = '{duckdb_temp}'")
             con.execute("SET max_temp_directory_size = '150GB'")
-            con.execute("PRAGMA enable_progress_bar")
-            con.execute("PRAGMA enable_progress_bar_print = true")
 
             # Custom JSON encoder to handle numpy types
             class NumpyEncoder(json.JSONEncoder):
@@ -562,6 +612,7 @@ def aggregate_runs_linear_duckdb(
                     "learning_rate": float(row_dict["learning_rate"]),
                     "learning_rate_str": lr_str,
                     "optimal_path": optimal_path,
+                    "path_mode": str(row_dict["path_mode"]),
                     # Back-compat keys sourced from new names
                     "average_reward_area_under_curve": float(
                         row_dict["total_rewards_mean"]
@@ -585,24 +636,34 @@ def aggregate_runs_linear_duckdb(
 
             try:
                 batch_df = con.execute(query).df()
-                # Write each row to JSONL immediately in plotting format (saves memory)
                 for _, row in batch_df.iterrows():
                     row_dict = row.to_dict()
-                    # Transform to plotting format
+                    dup_seeds = int(row_dict.get("dup_step_seeds", 0) or 0)
+                    if dup_seeds > 0:
+                        raise RuntimeError(
+                            f"Duplicate (seed, step) rows detected for lr={lr}, dim={dim}: {dup_seeds} seeds"
+                        )
                     plotting_dict = _transform_to_plotting_format(
                         row_dict, outputs_root
                     )
                     jsonl_file.write(json.dumps(plotting_dict, cls=NumpyEncoder) + "\n")
                 jsonl_file.flush()
                 total_rows += len(batch_df)
-                print(f"  Got {len(batch_df)} rows (total: {total_rows})")
-                del batch_df  # Free memory immediately
-            except Exception as e:
-                print(f"  Error processing lr={lr}, dim={dim}: {e}")
+                seeds_info = (
+                    [int(x) for x in batch_df["n_seeds"].tolist()]
+                    if not batch_df.empty
+                    else []
+                )
+                print(
+                    f"  Got {len(batch_df)} rows, seeds={seeds_info} (total: {total_rows})",
+                    flush=True,
+                )
+                del batch_df
             finally:
                 con.close()
-                del con  # Explicitly delete connection
-                gc.collect()  # Force garbage collection after each batch
+                del con
+                shutil.rmtree(duckdb_temp, ignore_errors=True)
+                gc.collect()
 
 
 def aggregate_runs_linear_exploration_duckdb(
@@ -644,24 +705,9 @@ def aggregate_runs_linear_exploration_duckdb(
 
     where_extra_sql = f" AND ({extra_where})" if extra_where else ""
 
-    # First, get unique (learning_rate, agent_pixel_view_edge_dim) combinations
-    con = duckdb.connect()
-    con.execute("SET preserve_insertion_order = false")
-
-    print(
-        "Discovering unique (learning_rate, agent_pixel_view_edge_dim) combinations..."
+    combos, combo_to_globs = _discover_linear_combos(
+        base, glob_path, recursive_glob, where_extra_sql, extra_where
     )
-    combo_query = f"""
-        SELECT DISTINCT 
-            CAST(step_size AS DOUBLE) AS learning_rate,
-            CAST(agent_pixel_view_edge_dim AS INTEGER) AS agent_pixel_view_edge_dim
-        FROM read_parquet('{glob_path}')
-        WHERE metric = 'reward_per_timestep'{where_extra_sql}
-        ORDER BY learning_rate, agent_pixel_view_edge_dim
-    """
-    combos = con.execute(combo_query).fetchall()
-    print(f"Found {len(combos)} unique (lr, dim) combinations")
-    con.close()
 
     def print_memory():
         """Print current memory usage (if psutil available)."""
@@ -1386,6 +1432,7 @@ def aggregate_runs_duckdb(
             os.path.dirname(__file__),
             "deep_aggregation_progress.jsonl",
         )
+    os.makedirs(os.path.dirname(os.path.abspath(jsonl_path)), exist_ok=True)
     print(f"Using results file: {jsonl_path}")
 
     depth_pattern = re.compile(r'"network_depth":\s*(\d+)')
@@ -1451,17 +1498,13 @@ def aggregate_runs_duckdb(
             SELECT * FROM per_seed_cum
             WHERE MOD(step, {int(step_subsample)}) = 0
         ),
-        curves AS (
+        curves_sub AS (
             SELECT
                 network_depth, network_width, learning_rate, optimal_path, step,
                 AVG(cum_avg) AS mean_curve,
                 STDDEV_SAMP(cum_avg) / NULLIF(SQRT(COUNT(*)), 0) AS sem_curve
-            FROM per_seed_cum
+            FROM per_seed_cum_sub
             GROUP BY 1,2,3,4,5
-        ),
-        curves_sub AS (
-            SELECT * FROM curves
-            WHERE MOD(step, {int(step_subsample)}) = 0
         ),
         per_seed_curve_arrays AS (
             SELECT
@@ -1724,12 +1767,15 @@ def run_selection_aggregation(
     agent_type: str = "linear",
     outputs_name: str = "full_run_linear_parquet_all_edge_dims_april_6",
     seed_max: int = 29,
+    base_dir: str | None = None,
+    output_dir: str | None = None,
+    threads: int = 4,
 ):
     """Phase 1: Aggregate selection seeds (all LR x capacity combos)."""
     path_modes = PATH_MODES_LINEAR if agent_type == "linear" else PATH_MODES_BASE
-    base_dir = (
-        f"/Users/frasermince/Programming/hidden_llava/current_processed/{outputs_name}"
-    )
+    data_dir = base_dir if base_dir is not None else os.path.join("data", "raw", outputs_name)
+    out_dir = output_dir if output_dir is not None else data_dir
+    os.makedirs(out_dir, exist_ok=True)
     aggregate_fn = (
         aggregate_runs_linear_duckdb
         if agent_type == "linear"
@@ -1741,14 +1787,17 @@ def run_selection_aggregation(
 
     for path_mode in path_modes:
         output_path = f"path_mode_{path_mode}"
-        outputs_root = f"{base_dir}/{agent_prefix}{output_path}"
-        aggregate_fn(
+        outputs_root = os.path.join(data_dir, f"{agent_prefix}{output_path}")
+        kwargs = dict(
             outputs_root=outputs_root,
-            jsonl_path=f"{base_dir}/{outputs_name}_{output_path}_selection.jsonl",
+            jsonl_path=os.path.join(out_dir, f"{outputs_name}_{output_path}_selection.jsonl"),
             recursive_glob="**/*.parquet",
             step_subsample=10,
             extra_where=seed_where,
         )
+        if agent_type == "linear":
+            kwargs["threads"] = threads
+        aggregate_fn(**kwargs)
 
 
 def run_confirmation_aggregation(
@@ -1758,21 +1807,24 @@ def run_confirmation_aggregation(
     selection_file_pattern: str | None = None,
     seed_min: int = 30,
     seed_max: int = 59,
+    data_dir: str | None = None,
+    output_dir: str | None = None,
+    threads: int = 4,
 ):
     """Phase 2: Use selection-phase results to pick best LR per capacity,
     then aggregate only those LRs on confirmation seeds.
 
     selection_dirs: directory or list of directories containing selection
-        results files. Defaults to the same folder as outputs_name.
+        results files. Defaults to the same folder as data_dir.
     selection_file_pattern: pattern for selection files per path_mode.
-        Use {path_mode} as placeholder. Defaults to
-        "{outputs_name}_path_mode_{path_mode}_selection.jsonl".
+        Use {path_mode} as placeholder.
     """
-    base = "/Users/frasermince/Programming/hidden_llava/current_processed"
-    data_dir = f"{base}/{outputs_name}"
+    raw_dir = data_dir if data_dir is not None else os.path.join("data", "raw", outputs_name)
+    out_dir = output_dir if output_dir is not None else os.path.join("data", "processed", outputs_name)
+    os.makedirs(out_dir, exist_ok=True)
 
     if selection_dirs is None:
-        sel_dirs = [data_dir]
+        sel_dirs = [raw_dir]
     elif isinstance(selection_dirs, str):
         sel_dirs = [selection_dirs]
     else:
@@ -1799,14 +1851,20 @@ def run_confirmation_aggregation(
         selection_files = []
         for sel_dir in sel_dirs:
             if selection_file_pattern:
-                selection_files.append(os.path.join(
-                    sel_dir, selection_file_pattern.format(path_mode=path_mode)
-                ))
-            else:
-                dir_name = os.path.basename(sel_dir)
                 selection_files.append(
-                    f"{sel_dir}/{dir_name}_{output_path}_aggregation_progress.jsonl"
+                    os.path.join(
+                        sel_dir, selection_file_pattern.format(path_mode=path_mode)
+                    )
                 )
+            else:
+                matches = sorted(
+                    glob.glob(os.path.join(sel_dir, f"*{output_path}_*.jsonl"))
+                )
+                if not matches:
+                    raise FileNotFoundError(
+                        f"No selection JSONL matching *{output_path}_*.jsonl in {sel_dir}"
+                    )
+                selection_files.append(matches[0])
 
         selected = select_fn(selection_files)
         print(f"\n=== {path_mode}: selected hyperparams ===")
@@ -1817,33 +1875,53 @@ def run_confirmation_aggregation(
             selected, agent_type, seed_min, seed_max
         )
 
-        outputs_root = f"{data_dir}/{agent_prefix}{output_path}"
-        aggregate_fn(
+        outputs_root = os.path.join(raw_dir, f"{agent_prefix}{output_path}")
+        kwargs = dict(
             outputs_root=outputs_root,
-            jsonl_path=f"{data_dir}/{outputs_name}_{output_path}_confirmation.jsonl",
+            jsonl_path=os.path.join(
+                out_dir, f"{outputs_name}_{output_path}_confirmation.jsonl"
+            ),
             recursive_glob="**/*.parquet",
             step_subsample=10,
             extra_where=extra_where,
         )
+        if agent_type == "linear":
+            kwargs["threads"] = threads
+        aggregate_fn(**kwargs)
 
 
 if __name__ == "__main__":
-    base = "/Users/frasermince/Programming/hidden_llava/current_processed"
+    parser = argparse.ArgumentParser(description="Aggregate Parquet runs via DuckDB.")
+    parser.add_argument("phase", choices=["selection", "confirmation"])
+    parser.add_argument("--agent-type", choices=["linear", "deep"], default="linear")
+    parser.add_argument("--outputs-name", required=True)
+    parser.add_argument("--data-dir", required=True)
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--selection-dirs", nargs="+", default=None)
+    parser.add_argument("--selection-file-pattern", default=None)
+    parser.add_argument("--seed-min", type=int, default=30)
+    parser.add_argument("--seed-max", type=int, default=59)
+    parser.add_argument("--threads", type=int, default=4)
+    args = parser.parse_args()
 
-    # # Deep confirmation
-    # run_confirmation_aggregation(
-    #     agent_type="deep",
-    #     outputs_name="full_run_deep_parquet_apr_6",
-    #     selection_dirs=f"{base}/deep_results_dec_7",
-    #     selection_file_pattern="{path_mode}_results.json",
-    # )
-
-    # Linear confirmation
-    run_confirmation_aggregation(
-        agent_type="linear",
-        outputs_name="full_run_linear_parquet_all_edge_dims_april_7",
-        selection_dirs=[
-            f"{base}/all_edge_dims_linear_qlearning_even_edge_dims_feb_26",
-            f"{base}/all_edge_dims_linear_qlearning_odd_edge_dims_feb_27",
-        ],
-    )
+    if args.phase == "selection":
+        run_selection_aggregation(
+            agent_type=args.agent_type,
+            outputs_name=args.outputs_name,
+            seed_max=args.seed_max,
+            base_dir=args.data_dir,
+            output_dir=args.output_dir,
+            threads=args.threads,
+        )
+    else:
+        run_confirmation_aggregation(
+            agent_type=args.agent_type,
+            outputs_name=args.outputs_name,
+            selection_dirs=args.selection_dirs,
+            selection_file_pattern=args.selection_file_pattern,
+            seed_min=args.seed_min,
+            seed_max=args.seed_max,
+            data_dir=args.data_dir,
+            output_dir=args.output_dir,
+            threads=args.threads,
+        )
