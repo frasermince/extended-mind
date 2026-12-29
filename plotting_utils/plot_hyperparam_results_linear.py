@@ -1,3 +1,4 @@
+import argparse
 import gc
 import json
 import os
@@ -56,6 +57,7 @@ PATH_TYPE_COLORS = {
     "Landmarks": "#8172b3",  # purple
     "Suboptimal Path": "#937860",  # brown
     "Non Stationary": "#937860",  # brown
+    "Dynamic": "#dd8452",  # orange (matches 2-bar Dynamic chart)
 }
 
 
@@ -1047,7 +1049,7 @@ def _plot_total_reward_by_capacity(
         handles2, labels2 = handles[midpoint:], labels_leg[midpoint:]
 
     legend1 = ax.legend(
-        handles,
+        handles1,
         labels1,
         loc="upper left",
         fontsize=22,
@@ -1112,7 +1114,10 @@ def _plot_total_reward_bars_full_range(
     x_per_path: List[np.ndarray] = []
 
     for i, (path_label, df) in enumerate(paths):
-        color = COLORS[i % len(COLORS)]
+        if path_label == "Dynamic" and n_paths == 2:
+            color = COLORS[1]
+        else:
+            color = _get_path_type_color(path_label)
 
         idx_capacity = df.groupby(GROUP_COLS)[metric].idxmax()
         best_rows = df.loc[idx_capacity]
@@ -1153,7 +1158,10 @@ def _plot_total_reward_bars_full_range(
             return np.array(candidate)
 
         for i, (path_label, df) in enumerate(paths):
-            color = COLORS[i % len(COLORS)]
+            if path_label == "Dynamic" and n_paths == 2:
+                color = COLORS[1]
+            else:
+                color = _get_path_type_color(path_label)
             offset = (i - (n_paths - 1) / 2) * bar_width
             for edge_dim_val in x_per_path[i]:
                 sub = df[df["edge_dim"] == int(edge_dim_val)]
@@ -1418,7 +1426,7 @@ def _plot_externalization_curves(
             f"sig={same_cap_sig[i]}"
         )
 
-    fig, ax = plt.subplots(figsize=(8, 4.5))
+    fig, ax = plt.subplots(figsize=(8, 5.5))
 
     pathless_color = _get_path_type_color(pathless_label)
     path_color = _get_path_type_color(path_label)
@@ -1431,7 +1439,7 @@ def _plot_externalization_curves(
         color="#9b8fbf",
         alpha=0.4,
         linewidth=0,
-        label="Externalizes Memory",
+        label="Externalizes\nMemory",
     )
 
     ax.plot(
@@ -1456,11 +1464,11 @@ def _plot_externalization_curves(
     ax.set_xticklabels([str(int(d**2)) for d in tick_edge_dims])
     ax.set_xlim(0, 24)
 
-    ax.set_xlabel(xlabel, fontsize=14)
-    ax.set_ylabel(ylabel, fontsize=14)
+    ax.set_xlabel(xlabel, fontsize=20)
+    ax.set_ylabel(ylabel, fontsize=20)
     if title:
-        ax.set_title(title, fontsize=16)
-    ax.tick_params(axis="both", which="major", labelsize=12)
+        ax.set_title(title, fontsize=22)
+    ax.tick_params(axis="both", which="major", labelsize=18)
 
     yticks = np.linspace(0, 10000, 6)
     ax.set_yticks(yticks)
@@ -1468,14 +1476,11 @@ def _plot_externalization_curves(
     ax.set_ylim(0, 10000)
     _strip_axes(ax)
 
-    legend = ax.legend(
-        fontsize=12,
-        title_fontsize=12,
+    ax.legend(
+        fontsize=16,
         loc="lower right",
-        frameon=True,
-        framealpha=0.5,
+        frameon=False,
     )
-    legend.get_frame().set_facecolor("white")
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     fig.tight_layout()
@@ -1505,6 +1510,7 @@ def _plot_pvals(
     show_sample_dots: bool = True,
     sample_dot_size: float = 18.0,
     sample_dot_alpha: float = 0.75,
+    mask_lower_triangle: bool = False,
 ) -> None:
     def series_to_list(series):
         return series.tolist()
@@ -1646,9 +1652,19 @@ def _plot_pvals(
     # "0.05" is rendered green (significant), matching what the externalization
     # chart shades. Keep this as a DataFrame so sns.heatmap picks up the
     # capacity tick labels from its index/columns.
+    mask = None
+    if mask_lower_triangle:
+        mask = np.zeros_like(p_values_df.values, dtype=bool)
+        size_labels = list(p_values_df.index)
+        for i, si in enumerate(size_labels):
+            for j, sj in enumerate(size_labels):
+                if int(si) > int(sj):
+                    mask[i, j] = True
+
     color_matrix = (np.round(p_values_df, 2) <= 0.05).astype(int)
     ax = sns.heatmap(
         color_matrix,
+        mask=mask,
         annot=p_values_df,
         fmt=".2f",
         cmap=custom_cmap,
@@ -1659,45 +1675,30 @@ def _plot_pvals(
     )
     ax.tick_params(axis="both", labelsize=tick_label_size)
 
-    # Per-row externalization verdict + outline of headline cells.
-    # Rows = path capacity (sorted ascending), cols = pathless capacity.
-    # Row r externalizes iff:
-    #   (C1) the cell immediately right of the diagonal (col r+1) is green
-    #        — there's a non-empty initial run of greens before pathless
-    #        catches up at C'. The run's length tells us how much less
-    #        capacity path needed; we only test that the run is non-empty.
-    #   (C2) every cell in cols 0..r is green — pathless of every equal-or-
-    #        smaller capacity is significantly worse than path. (Pending
-    #        confirmation with advisor; this is the strictest reading.)
-    # For each green upper-triangle cell in a passing row, overlay a thick
-    # black outline so the headline claim cells stand out.
-    # Round p-values to the same precision the heatmap annotates (2 decimals)
-    # before thresholding, so a cell displayed "0.05" is always significant.
+    # Per-row externalization verdict + outline of headline cells (when unmasked).
     sig = (np.round(p_values_df.values, 2) <= 0.05)
     n_rows = sig.shape[0]
-    for r in range(n_rows):
-        cond1 = (r + 1 < n_rows) and bool(sig[r, r + 1])
-        cond2 = bool(sig[r, : r + 1].all())
-        if not (cond1 and cond2):
-            continue
-        # Border only the contiguous initial run of greens to the right of
-        # the diagonal — the cells up to C', where pathless first catches up.
-        # Stray greens past the first gray are noise and don't get bordered.
-        for c in range(r + 1, n_rows):
-            if not sig[r, c]:
-                break
-            inset = 0.06
-            ax.add_patch(
-                Rectangle(
-                    (c + inset, r + inset),
-                    1 - 2 * inset,
-                    1 - 2 * inset,
-                    fill=False,
-                    edgecolor="black",
-                    linewidth=1.5,
-                    zorder=10,
+    if not mask_lower_triangle:
+        for r in range(n_rows):
+            cond1 = (r + 1 < n_rows) and bool(sig[r, r + 1])
+            cond2 = bool(sig[r, : r + 1].all())
+            if not (cond1 and cond2):
+                continue
+            for c in range(r + 1, n_rows):
+                if not sig[r, c]:
+                    break
+                inset = 0.06
+                ax.add_patch(
+                    Rectangle(
+                        (c + inset, r + inset),
+                        1 - 2 * inset,
+                        1 - 2 * inset,
+                        fill=False,
+                        edgecolor="black",
+                        linewidth=1.5,
+                        zorder=10,
+                    )
                 )
-            )
 
     plt.gca().grid(False)
 
@@ -1722,8 +1723,8 @@ def _plot_pvals(
     plt.xlabel(f"Capacity ({pathless_label})", fontsize=26)
     plt.ylabel(f"Capacity ({path_label})", fontsize=26)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    fig.savefig(f"{output_path}.pdf", dpi=150)
-    fig.savefig(f"{output_path}.png", dpi=150)
+    fig.savefig(f"{output_path}.pdf", dpi=150, bbox_inches="tight")
+    fig.savefig(f"{output_path}.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -1854,9 +1855,125 @@ def _plot_equivalence_pvals(
     plt.xlabel(f"Capacity ({pathless_label})", fontsize=26)
     plt.ylabel(f"Capacity ({path_label})", fontsize=26)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    fig.savefig(f"{output_path}.pdf", dpi=150)
-    fig.savefig(f"{output_path}.png", dpi=150)
+    fig.savefig(f"{output_path}.pdf", dpi=150, bbox_inches="tight")
+    fig.savefig(f"{output_path}.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
+
+
+def _externalizing_edge_dims(
+    pathless_df: pd.DataFrame,
+    path_df: pd.DataFrame,
+    metric: str,
+    dot_metric: str,
+) -> set[int]:
+    """Return the set of edge_dims that pass the externalization verdict (C1 and C2)."""
+    edge_dims = sorted(int(d) for d in pathless_df["edge_dim"].unique())
+
+    def _best_seeds(df: pd.DataFrame, ed: int) -> Optional[np.ndarray]:
+        sub = df[df["edge_dim"] == ed]
+        if sub.empty:
+            return None
+        best_idx = sub[metric].idxmax()
+        return np.array(sub.loc[best_idx, dot_metric])
+
+    n = len(edge_dims)
+    sig = np.zeros((n, n), dtype=bool)
+    for r, ed_p in enumerate(edge_dims):
+        data_p = _best_seeds(path_df, ed_p)
+        for c, ed_n in enumerate(edge_dims):
+            data_n = _best_seeds(pathless_df, ed_n)
+            if data_p is None or data_n is None:
+                continue
+            _, p_val = stats.ttest_ind(data_n, data_p, equal_var=True, alternative="less")
+            sig[r, c] = round(float(p_val), 2) <= 0.05
+
+    passing: set[int] = set()
+    for r, ed in enumerate(edge_dims):
+        if (r + 1 < n) and bool(sig[r, r + 1]) and bool(sig[r, : r + 1].all()):
+            passing.add(ed)
+    return passing
+
+
+def _generate_latex_full_table(
+    pathless_df: pd.DataFrame,
+    path_experiments: list,
+    metric: str,
+    dot_metric: str,
+    error_metric: str,
+    output_path: str,
+    decimal_places: int = 2,
+    pathless_label: str = "Artifactless",
+    cols_per_panel: int = 6,
+) -> None:
+    """Generate the 24-capacity multi-panel LaTeX table (Table 1 in NeurIPS draft),
+    bolding cells that satisfy the externalization verdict."""
+    edge_dims = sorted(int(d) for d in pathless_df["edge_dim"].unique())
+
+    def _best_map(df: pd.DataFrame) -> Dict[int, Tuple[float, float]]:
+        idx = df.groupby(["edge_dim"])[metric].idxmax()
+        best = df.loc[idx]
+        return {
+            int(r["edge_dim"]): (float(r[metric]), float(r[error_metric]))
+            for _, r in best.iterrows()
+        }
+
+    all_rows: List[Tuple[str, Dict[int, Tuple[float, float]], set[int]]] = [
+        (pathless_label, _best_map(pathless_df), set())
+    ]
+    for label, df in path_experiments:
+        passing = _externalizing_edge_dims(pathless_df, df, metric, dot_metric)
+        all_rows.append((label, _best_map(df), passing))
+
+    panels = [
+        edge_dims[i : i + cols_per_panel]
+        for i in range(0, len(edge_dims), cols_per_panel)
+    ]
+    blocks = []
+    for panel_dims in panels:
+        num_cols = len(panel_dims)
+        col_format = "l" + "c" * num_cols
+        header_row = " & ".join([f"\\textbf{{{ed**2}}}" for ed in panel_dims])
+        lines = [
+            f"\\begin{{tabular}}{{{col_format}}}",
+            "\\toprule",
+            f"\\textbf{{Setting}} & \\multicolumn{{{num_cols}}}{{c}}{{\\textbf{{Capacity}}}} \\\\",
+            f"\\cmidrule(lr){{2-{num_cols + 1}}}",
+            f" & {header_row} \\\\",
+            "\\midrule",
+        ]
+        for label, data_map, passing in all_rows:
+            cells = [label]
+            for ed in panel_dims:
+                if ed in data_map:
+                    m, s = data_map[ed]
+                    if ed in passing:
+                        cells.append(f"\\textbf{{{m:.{decimal_places}f} $\\pm$ {s:.{decimal_places}f}}}")
+                    else:
+                        cells.append(f"${m:.{decimal_places}f} \\pm {s:.{decimal_places}f}$")
+                else:
+                    cells.append("N/A")
+            lines.append(" & ".join(cells) + " \\\\")
+        lines.append("\\bottomrule")
+        lines.append("\\end{tabular}")
+        blocks.append("\n".join(lines))
+
+    latex_doc = (
+        "\\documentclass{article}\n"
+        "\\usepackage[paperwidth=30cm,paperheight=24cm,margin=5mm]{geometry}\n"
+        "\\usepackage{booktabs}\n"
+        "\\usepackage{amsmath}\n"
+        "\\usepackage{amssymb}\n"
+        "\\usepackage[T1]{fontenc}\n"
+        "\\pagestyle{empty}\n\n"
+        "\\begin{document}\n"
+        "\\centering\n"
+        + "\n\\vspace{4mm}\n\n".join(blocks)
+        + "\n\\end{document}\n"
+    )
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(latex_doc)
+    print(f"Successfully wrote full LaTeX table to: {output_path}")
 
 
 def _generate_latex_pvals_table(
@@ -1870,6 +1987,7 @@ def _generate_latex_pvals_table(
     ylabel: str,
     output_path: str,
     decimal_places: int = 2,
+    pathless_label: str = "No Path",
 ) -> None:
     """
     Generates a complete LaTeX document using the 'article' class,
@@ -1899,19 +2017,19 @@ def _generate_latex_pvals_table(
 
     # 4. Format the data for the table structure: Mean \pm SEM
     formatted_data = {}
-    row_labels = ["No Path"]
+    row_labels = [pathless_label]
 
-    # Format No Path data
+    # Format baseline data
     for edge_dim in edge_dims:
         no_path = pathless_agg_results[pathless_agg_results["edge_dim"] == edge_dim]
         if not no_path.empty:
             mean_np = no_path["mean"].iloc[0]
             sem_np = no_path["sem"].iloc[0]
-            formatted_data[edge_dim, "No Path"] = (
+            formatted_data[edge_dim, pathless_label] = (
                 f"${mean_np:.{decimal_places}f} \\pm {sem_np:.{decimal_places}f}$"
             )
         else:
-            formatted_data[edge_dim, "No Path"] = "N/A"
+            formatted_data[edge_dim, pathless_label] = "N/A"
 
     # Process each path experiment
     for path_label, path_df in path_experiments:
@@ -1994,14 +2112,12 @@ def _generate_latex_pvals_table(
 \\end{{document}}"""
 
     # --- File Writing ---
-    try:
-        with open(output_path, "w") as f:
-            f.write(latex_document)
-        print(f"Successfully wrote LaTeX table to: {output_path}")
-        print("To compile to PDF, use: pdflatex " + output_path)
-        print("Then crop with: pdfcrop " + output_path.replace(".tex", ".pdf"))
-    except Exception as e:
-        print(f"Error writing to file {output_path}: {e}")
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(latex_document)
+    print(f"Successfully wrote LaTeX table to: {output_path}")
+    print("To compile to PDF, use: pdflatex " + output_path)
+    print("Then crop with: pdfcrop " + output_path.replace(".tex", ".pdf"))
 
 
 # def nonstationary_main():
@@ -2842,46 +2958,69 @@ def _slug(label: str) -> str:
     return label.lower().replace(" ", "_")
 
 
-def all_edge_dims_main():
-    root = "linear_plots_final"
+def _resolve_linear_file(directory: str, path_mode: str, suffixes: List[str]) -> str:
+    """Find a JSONL file for `path_mode` in `directory` matching any candidate suffix."""
+    dir_name = os.path.basename(os.path.normpath(directory))
+    candidates = []
+    for suffix in suffixes:
+        candidates.append(os.path.join(directory, f"{dir_name}_path_mode_{path_mode}_{suffix}"))
+        candidates.append(os.path.join(directory, f"path_mode_{path_mode}_{suffix}"))
+        candidates.append(os.path.join(directory, f"{path_mode}_{suffix}"))
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    # Fallback: scan directory for any file containing path_mode_<MODE> and ending with a matching suffix
+    if os.path.isdir(directory):
+        for fname in sorted(os.listdir(directory)):
+            if f"path_mode_{path_mode}_" in fname and any(fname.endswith(s) for s in suffixes):
+                return os.path.join(directory, fname)
+    raise FileNotFoundError(
+        f"Could not find file for path_mode={path_mode} in {directory} (suffixes={suffixes})"
+    )
+
+
+def all_edge_dims_main(
+    confirmation_dir: str = "data/processed/linear_confirmation",
+    selection_dirs: Optional[List[str]] = None,
+    output_dir: str = "linear_plots_final",
+    baseline_label: str = "Artifactless",
+    mask_lower_triangle: bool = False,
+):
+    root = output_dir
     EXP1 = "experiment_1"
     EXP2 = "experiment_2"
     EXP3 = "experiment_3"
 
-    outputs_name = "full_run_linear_parquet_all_edge_dims_april_7"
-    base = (
-        f"/Users/frasermince/Programming/hidden_llava/current_processed/{outputs_name}"
-    )
-    no_path = f"{base}/{outputs_name}_path_mode_NONE_confirmation.jsonl"
-    optimal_path = f"{base}/{outputs_name}_path_mode_SHORTEST_PATH_confirmation.jsonl"
-    suboptimal_path = (
-        f"{base}/{outputs_name}_path_mode_SUBOPTIMAL_PATH_confirmation.jsonl"
-    )
-    misleading_path = (
-        f"{base}/{outputs_name}_path_mode_MISLEADING_PATH_confirmation.jsonl"
-    )
-    random_path = f"{base}/{outputs_name}_path_mode_RANDOM_PATH_confirmation.jsonl"
-    landmarks_path = f"{base}/{outputs_name}_path_mode_LANDMARKS_confirmation.jsonl"
-    visited_cells_path = (
-        f"{base}/{outputs_name}_path_mode_VISITED_CELLS_confirmation.jsonl"
-    )
+    if selection_dirs is None:
+        selection_dirs = [
+            "data/processed/linear_selection_even",
+            "data/processed/linear_selection_odd",
+        ]
 
-    # Selection-phase results (full LR sweeps) live in separate dirs and are
-    # loaded only for the step-size sweep charts, which need every LR rather
-    # than the single best LR picked for confirmation.
-    selection_dirs = [
-        f"/Users/frasermince/Programming/hidden_llava/current_processed/all_edge_dims_linear_qlearning_even_edge_dims_feb_26",
-        f"/Users/frasermince/Programming/hidden_llava/current_processed/all_edge_dims_linear_qlearning_odd_edge_dims_feb_27",
-    ]
+    def _conf_file(path_mode: str) -> str:
+        return _resolve_linear_file(
+            confirmation_dir,
+            path_mode,
+            ["confirmation.jsonl", "aggregation_progress.jsonl"],
+        )
 
     def _selection_files(path_mode: str) -> List[str]:
-        files = []
-        for sel_dir in selection_dirs:
-            dir_name = os.path.basename(sel_dir)
-            files.append(
-                f"{sel_dir}/{dir_name}_path_mode_{path_mode}_aggregation_progress.jsonl"
+        return [
+            _resolve_linear_file(
+                sel_dir,
+                path_mode,
+                ["selection.jsonl", "aggregation_progress.jsonl"],
             )
-        return files
+            for sel_dir in selection_dirs
+        ]
+
+    no_path = _conf_file("NONE")
+    optimal_path = _conf_file("SHORTEST_PATH")
+    suboptimal_path = _conf_file("SUBOPTIMAL_PATH")
+    misleading_path = _conf_file("MISLEADING_PATH")
+    random_path = _conf_file("RANDOM_PATH")
+    landmarks_path = _conf_file("LANDMARKS")
+    visited_cells_path = _conf_file("VISITED_CELLS")
 
     SUBSET_EDGE_DIMS = [4, 8, 16, 20, 24]
 
@@ -2905,7 +3044,7 @@ def all_edge_dims_main():
 
     # Experiment 1 — pathless vs optimal, full-range bar chart
     _plot_total_reward_bars_full_range(
-        paths=[("Artifactless", no_path_df), ("Optimal Path", optimal_path_df)],
+        paths=[(baseline_label, no_path_df), ("Optimal Path", optimal_path_df)],
         metric="average_reward_area_under_curve",
         dot_metric="per_seed_aucs",
         error_metric="per_seed_auc_standard_error",
@@ -2921,12 +3060,12 @@ def all_edge_dims_main():
     _plot_externalization_curves(
         pathless_df=no_path_df,
         path_df=optimal_path_df,
-        pathless_label="Artifactless",
+        pathless_label=baseline_label,
         path_label="Optimal Path",
         metric="average_reward_area_under_curve",
         dot_metric="per_seed_aucs",
         error_metric="per_seed_auc_standard_error",
-        title="",
+        title="Optimal Path",
         xlabel="Capacity",
         ylabel="Total Reward",
         output_path=_exp_path(
@@ -2938,7 +3077,7 @@ def all_edge_dims_main():
     # Experiment 2 — line chart over every path
     _plot_total_reward_lines_by_path_type(
         paths=[
-            ("Artifactless", no_path_df),
+            (baseline_label, no_path_df),
             ("Random Path", random_path_df),
             ("Landmarks", landmarks_df),
             ("Misleading Path", misleading_path_df),
@@ -2957,7 +3096,7 @@ def all_edge_dims_main():
         show_error_bars=True,
     )
 
-    # Experiment 2 — full-range bar chart per static path (Artifactless vs single)
+    # Experiment 2 — full-range bar chart per static path (baseline vs single)
     exp2_full_bar_pairs = [
         ("Optimal Path", optimal_path_df),
         ("Suboptimal Path", suboptimal_path_df),
@@ -2967,7 +3106,7 @@ def all_edge_dims_main():
     ]
     for path_label, path_variant_df in exp2_full_bar_pairs:
         _plot_total_reward_bars_full_range(
-            paths=[("Artifactless", no_path_df), (path_label, path_variant_df)],
+            paths=[(baseline_label, no_path_df), (path_label, path_variant_df)],
             metric="average_reward_area_under_curve",
             dot_metric="per_seed_aucs",
             error_metric="per_seed_auc_standard_error",
@@ -2986,12 +3125,12 @@ def all_edge_dims_main():
         _plot_externalization_curves(
             pathless_df=no_path_df,
             path_df=path_variant_df,
-            pathless_label="Artifactless",
+            pathless_label=baseline_label,
             path_label=path_label,
             metric="average_reward_area_under_curve",
             dot_metric="per_seed_aucs",
             error_metric="per_seed_auc_standard_error",
-            title="",
+            title=path_label,
             xlabel="Capacity",
             ylabel="Total Reward",
             output_path=_exp_path(
@@ -3005,7 +3144,7 @@ def all_edge_dims_main():
 
     # Experiment 3 — full-range bar chart + line chart for visited cells
     _plot_total_reward_bars_full_range(
-        paths=[("Artifactless", no_path_df), ("Dynamic", visited_cells_df)],
+        paths=[(baseline_label, no_path_df), ("Dynamic", visited_cells_df)],
         metric="average_reward_area_under_curve",
         dot_metric="per_seed_aucs",
         error_metric="per_seed_auc_standard_error",
@@ -3034,18 +3173,34 @@ def all_edge_dims_main():
     _plot_externalization_curves(
         pathless_df=no_path_df,
         path_df=visited_cells_df,
-        pathless_label="Artifactless",
+        pathless_label=baseline_label,
         path_label="Dynamic",
         metric="average_reward_area_under_curve",
         dot_metric="per_seed_aucs",
         error_metric="per_seed_auc_standard_error",
-        title="",
+        title="Dynamic",
         xlabel="Capacity",
         ylabel="Total Reward",
         output_path=_exp_path(
             root, EXP3, "externalization", "externalization_dynamic"
         ),
         agg="max",
+    )
+    _generate_latex_full_table(
+        pathless_df=no_path_df,
+        path_experiments=[
+            ("Optimal", optimal_path_df),
+            ("Suboptimal", suboptimal_path_df),
+            ("Misleading", misleading_path_df),
+            ("Random", random_path_df),
+            ("Landmarks", landmarks_df),
+            ("Dynamic", visited_cells_df),
+        ],
+        metric="average_reward_area_under_curve",
+        dot_metric="per_seed_aucs",
+        error_metric="per_seed_auc_standard_error",
+        output_path=_exp_path(root, EXP2, "tables", "all_paths_table_full.tex"),
+        pathless_label=baseline_label,
     )
 
     # Full-range p-value heatmaps. Run before Phase 1's del so we don't have
@@ -3060,10 +3215,11 @@ def all_edge_dims_main():
         xlabel="Capacity",
         ylabel="Total Reward",
         path_label="Optimal Path",
-        pathless_label="Artifactless",
+        pathless_label=baseline_label,
         output_path=_exp_path(root, EXP1, "pvals", "optimal_path_pvals_full"),
         agg="max",
         show_sample_dots=True,
+        mask_lower_triangle=mask_lower_triangle,
     )
     for path_label, path_variant_df in [
         ("Optimal Path", optimal_path_df),
@@ -3082,12 +3238,13 @@ def all_edge_dims_main():
             xlabel="Capacity",
             ylabel="Total Reward",
             path_label=path_label,
-            pathless_label="Artifactless",
+            pathless_label=baseline_label,
             output_path=_exp_path(
                 root, EXP2, "pvals", f"{_slug(path_label)}_pvals_full"
             ),
             agg="max",
             show_sample_dots=True,
+            mask_lower_triangle=mask_lower_triangle,
         )
     _plot_pvals(
         pathless_df=no_path_df,
@@ -3099,10 +3256,11 @@ def all_edge_dims_main():
         xlabel="Capacity",
         ylabel="Total Reward",
         path_label="Dynamic Path",
-        pathless_label="Artifactless",
+        pathless_label=baseline_label,
         output_path=_exp_path(root, EXP3, "pvals", "dynamic_path_pvals_full"),
         agg="max",
         show_sample_dots=True,
+        mask_lower_triangle=mask_lower_triangle,
     )
 
     # Filter to subset, drop the full _dfs and the temporary path-tuple list
@@ -3154,7 +3312,7 @@ def all_edge_dims_main():
     gc.collect()
 
     sweep_variants_by_label = {
-        "Artifactless": [("Artifactless", no_path_sweep_sub)],
+        baseline_label: [(baseline_label, no_path_sweep_sub)],
         "Optimal Path": [("Optimal Path", optimal_path_sweep_sub)],
         "Suboptimal Path": [("Suboptimal Path", suboptimal_path_sweep_sub)],
         "Misleading Path": [("Misleading Path", misleading_path_sweep_sub)],
@@ -3167,7 +3325,7 @@ def all_edge_dims_main():
     # Phase 3 — subset charts (using `_sub` and `_sweep_sub` only).
     # ==================================================================
     just_optimal_path = [("Optimal Path", optimal_path_sub)]
-    just_no_path = [("Artifactless", no_path_sub)]
+    just_no_path = [(baseline_label, no_path_sub)]
     just_misleading_path = [("Misleading Path", misleading_path_sub)]
     just_suboptimal_path = [("Suboptimal Path", suboptimal_path_sub)]
     just_random_path = [("Random Path", random_path_sub)]
@@ -3175,7 +3333,7 @@ def all_edge_dims_main():
     just_visited_cells = [("Dynamic", visited_cells_sub)]
 
     path_tuples = [
-        ("Artifactless", no_path_sub),
+        (baseline_label, no_path_sub),
         ("Random Path", random_path_sub),
         ("Landmarks", landmarks_sub),
         ("Misleading Path", misleading_path_sub),
@@ -3183,11 +3341,11 @@ def all_edge_dims_main():
         ("Optimal Path", optimal_path_sub),
     ]
     path_tuples_no_path_optimal = [
-        ("Artifactless", no_path_sub),
+        (baseline_label, no_path_sub),
         ("Optimal Path", optimal_path_sub),
     ]
     path_tuples_no_path_dynamic = [
-        ("Artifactless", no_path_sub),
+        (baseline_label, no_path_sub),
         ("Dynamic", visited_cells_sub),
     ]
 
@@ -3236,10 +3394,11 @@ def all_edge_dims_main():
         xlabel="Capacity",
         ylabel="Total Reward",
         path_label="Optimal Path",
-        pathless_label="Artifactless",
+        pathless_label=baseline_label,
         output_path=_exp_path(root, EXP1, "pvals", "optimal_path_pvals"),
         agg="max",
         show_sample_dots=True,
+        mask_lower_triangle=mask_lower_triangle,
     )
 
     # ------------------------------------------------------------------
@@ -3300,10 +3459,11 @@ def all_edge_dims_main():
             xlabel="Capacity",
             ylabel="Total Reward",
             path_label=path_label,
-            pathless_label="Artifactless",
+            pathless_label=baseline_label,
             output_path=_exp_path(root, EXP2, "pvals", f"{_slug(path_label)}_pvals"),
             agg="max",
             show_sample_dots=True,
+            mask_lower_triangle=mask_lower_triangle,
         )
     exp2_table = [
         ("Optimal", optimal_path_sub),
@@ -3311,6 +3471,7 @@ def all_edge_dims_main():
         ("Misleading", misleading_path_sub),
         ("Random", random_path_sub),
         ("Landmarks", landmarks_sub),
+        ("Dynamic", visited_cells_sub),
     ]
     _generate_latex_pvals_table(
         pathless_df=no_path_sub,
@@ -3322,6 +3483,7 @@ def all_edge_dims_main():
         xlabel="Capacity",
         ylabel="Total Reward",
         output_path=_exp_path(root, EXP2, "tables", "all_paths_table.tex"),
+        pathless_label=baseline_label,
     )
 
     # ------------------------------------------------------------------
@@ -3367,16 +3529,53 @@ def all_edge_dims_main():
         xlabel="Capacity",
         ylabel="Total Reward",
         path_label="Dynamic Path",
-        pathless_label="Artifactless",
+        pathless_label=baseline_label,
         output_path=_exp_path(root, EXP3, "pvals", "dynamic_path_pvals"),
         agg="max",
         show_sample_dots=True,
+        mask_lower_triangle=mask_lower_triangle,
     )
 
 
 if __name__ == "__main__":
-    all_edge_dims_main()
-    # nonstationary_exploration_main()
+    parser = argparse.ArgumentParser(description="Generate linear Q-learning paper figures.")
+    parser.add_argument(
+        "--confirmation-dir",
+        default="data/processed/linear_confirmation",
+        help="Directory containing linear confirmation JSONL files.",
+    )
+    parser.add_argument(
+        "--selection-dirs",
+        nargs="+",
+        default=[
+            "data/processed/linear_selection_even",
+            "data/processed/linear_selection_odd",
+        ],
+        help="Directories containing linear selection-phase LR sweep JSONL files.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="linear_plots_final",
+        help="Root directory for generated plots.",
+    )
+    parser.add_argument(
+        "--baseline-label",
+        default="Artifactless",
+        help="Legend/axis label for the baseline condition (e.g. 'Artifactless' or 'No Path').",
+    )
+    parser.add_argument(
+        "--mask-lower-triangle",
+        action="store_true",
+        help="Mask lower triangle of p-value heatmaps (matches initial arXiv layout).",
+    )
+    args = parser.parse_args()
+    all_edge_dims_main(
+        confirmation_dir=args.confirmation_dir,
+        selection_dirs=args.selection_dirs,
+        output_dir=args.output_dir,
+        baseline_label=args.baseline_label,
+        mask_lower_triangle=args.mask_lower_triangle,
+    )
     # all_paths_main_extra_seeds()
     # nonstationary_local_test()
 

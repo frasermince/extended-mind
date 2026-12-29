@@ -12,7 +12,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.colors import ListedColormap  # noqa: E402
-from matplotlib.patches import Patch  # noqa: E402
+from matplotlib.patches import Patch, Rectangle  # noqa: E402
 
 # Prefer Helvetica-like sans fonts (Nature-style)
 matplotlib.rcParams.update(
@@ -222,10 +222,32 @@ def _add_legend(ax: plt.Axes, title: str = "Network Size") -> None:
         )
 
 
+# Stable color mapping for path-type labels (matches linear plotting script)
+PATH_TYPE_COLORS = {
+    "No Path": "#4c72b0",  # blue
+    "Artifactless": "#4c72b0",  # blue (alias for No Path)
+    "Optimal Path": "#dd8452",  # orange
+    "Misleading Path": "#55a868",  # green
+    "Random Path": "#c44e52",  # red
+    "Landmarks": "#8172b3",  # purple
+    "Suboptimal Path": "#937860",  # brown
+    "Non Stationary": "#937860",  # brown
+}
+
+
+def _get_path_type_color(label: str) -> str:
+    """Return a stable color for a path-type label, falling back to COLORS cycling."""
+    return PATH_TYPE_COLORS.get(label, COLORS[hash(label) % len(COLORS)])
+
+
+def _slug(label: str) -> str:
+    return label.lower().replace(" ", "_")
+
+
 def _build_pair_color_map(
     df_all: pd.DataFrame,
     cmap_name: str = "tab20",
-) -> Dict[Tuple[int, int], tuple]:
+) -> Dict[Tuple[int, int], str]:
     """Create a stable color map for (depth,width) pairs across plots."""
     pairs_iter = (
         df_all[["depth", "width"]]
@@ -234,17 +256,12 @@ def _build_pair_color_map(
         .itertuples(index=False, name=None)
     )
     pairs = list(pairs_iter)
-    num_pairs = max(1, len(pairs))
-    cmap = plt.get_cmap(cmap_name)
-    pair_to_color: Dict[Tuple[int, int], tuple] = {
-        pair: cmap(idx / max(1, num_pairs - 1)) for idx, pair in enumerate(pairs)
-    }
-    return pair_to_color
+    return {pair: COLORS[idx % len(COLORS)] for idx, pair in enumerate(pairs)}
 
 
 def _plot_step_size_sweep(
     paths: List[Tuple[str, pd.DataFrame]],
-    shared_colors: Dict[Tuple[int, int], tuple],
+    shared_colors: Dict[Tuple[int, int], str],
     ylabel: str,
     output_path: str,
 ) -> None:
@@ -256,10 +273,7 @@ def _plot_step_size_sweep(
         if df.empty:
             return
 
-    lr_strs = _sort_unique(paths[0][1]["learning_rate_str"].unique().tolist())
-    base_width = max(8, 0.6 * len(lr_strs))
-    fig_width = base_width * 2 + 4.0
-    fig, axes = plt.subplots(1, len(paths), figsize=(fig_width, 5), squeeze=False)
+    fig, axes = plt.subplots(1, len(paths), figsize=(8 * len(paths), 6), squeeze=False)
 
     pair_to_color = shared_colors
 
@@ -287,7 +301,7 @@ def _plot_step_size_sweep(
             y = np.array([sub_map.get(lr, np.nan) for lr in lr_strs_local], dtype=float)
 
             color = pair_to_color[(depth_val, width_val)]
-            (line,) = ax.plot(
+            ax.plot(
                 x,
                 y,
                 marker="o",
@@ -299,15 +313,18 @@ def _plot_step_size_sweep(
             )
             _mark_curve_max(ax, x, y, color)
 
-        # X ticks are LR strings - styling with larger fonts
-        ax.tick_params(axis="both", which="major", labelsize=14)
-        ax.set_title(title, fontsize=16)
+        ax.tick_params(axis="both", which="major", labelsize=26)
+        ax.tick_params(axis="both", which="minor", labelsize=24)
+        ax.set_title(title, fontsize=26)
         ax.set_xticks(x)
         ax.set_xticklabels(lr_strs_local, rotation=45, ha="right")
-        ax.set_xlabel("Step-size", fontsize=14)
-        ax.set_ylabel(ylabel, fontsize=14)
+        ax.set_xlabel("Step-size", fontsize=26)
+        yticks = np.linspace(0, 5500, 5)
+        ax.set_yticks(yticks)
+        ax.set_yticklabels([int(t) for t in yticks])
+        ax.set_ylabel(ylabel, fontsize=26)
+        ax.set_ylim(0, 5500)
 
-        # Visual cleanup & snap limits to ticks
         _strip_axes(ax)
         _snap_axes_to_ticks(ax)
 
@@ -329,24 +346,28 @@ def _plot_step_size_sweep(
                 ax.set_ylim(*common_ylim)
                 _snap_axes_to_ticks(ax)
 
-    # After plotting both panels
     for ax in axes[0, :]:
         if ax.get_visible():
-            _add_legend(ax, "Network Size")
-            ax.legend(fontsize=12, title_fontsize=12)
+            legend = ax.legend(
+                fontsize=22,
+                loc="upper right",
+                frameon=True,
+                framealpha=0.5,
+            )
+            legend.get_frame().set_facecolor("white")
 
-    fig.tight_layout(pad=1.5)
+    fig.tight_layout()
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     fig.savefig(_to_pdf_path(output_path), bbox_inches="tight")
     png_path = _to_pdf_path(output_path).replace(".pdf", ".png")
     fig.savefig(png_path, bbox_inches="tight")
-    # plt.show()
+    plt.close(fig)
 
 
 def _plot_best_avg_reward_curves(
     label: str,
     df: pd.DataFrame,
-    shared_colors: Dict[Tuple[int, int], tuple],
+    shared_colors: Dict[Tuple[int, int], str],
     output_path: str,
 ) -> None:
     """Plot reward curves by capacity, selecting the learning rate that maximizes
@@ -372,8 +393,7 @@ def _plot_best_avg_reward_curves(
             ax.set_visible(False)
             return
         groups = df_panel.groupby(["depth", "width"], dropna=False)
-        panel_max_x: Optional[int] = None
-        ymax = 0
+        x = None
         for (depth_val, width_val), sub in groups:
             sub_valid = sub.dropna(
                 subset=[
@@ -387,26 +407,20 @@ def _plot_best_avg_reward_curves(
             idx = sub_valid["average_reward_area_under_curve"].idxmax()
             best_row = df_panel.loc[idx]
 
-            # mean_curve, sem_curve = _curve_mean_sem_from_row_val(
-            #     best_row.get("average_reward_curve")
-            # )
             mean_curve = np.asarray(best_row["average_reward_curve"]).mean(axis=0)
             sem_curve = np.asarray(best_row["average_reward_curve_standard_error"])
             if mean_curve is None:
                 continue
-            # Plot x in thousands of steps: raw step index divided by 1000
+            # Plot x in thousands of steps: subsampled every 10 steps -> index / 100
             x = np.arange(mean_curve.shape[0], dtype=float) / 100.0
-            panel_max_x = max(panel_max_x or 0, int(x[-1]))
             color = pair_to_color[(int(depth_val), int(width_val))]
-            label = f"{int(depth_val)}x{int(width_val)}"  # capacity only; no LR
+            cap_label = f"{int(depth_val)}x{int(width_val)}"
             ax.plot(
                 x,
                 mean_curve,
-                linewidth=3.0,
-                alpha=0.9,
                 linestyle="-",
                 color=color,
-                label=label,
+                label=cap_label,
             )
 
             if sem_curve is not None and np.all(np.isfinite(sem_curve)):
@@ -418,59 +432,187 @@ def _plot_best_avg_reward_curves(
                     alpha=0.15,
                     linewidth=0,
                 )
-            ymax = np.max(np.append([ymax], mean_curve + sem_curve))
 
-        # Optimal policy
-        # reward, total_reward = 0., 0.
-        # optimal_average_rewards = []
-        # for t in range(1, 100000+1):
-        #   reward = 1. if t % 15 == 0 else 0.
-        #   total_reward += reward
-        #   optimal_average_rewards += [total_reward / t]
-
-        # ax.axhline(y=np.max(optimal_average_rewards),
-        #         linewidth=1.0,
-        #         alpha=0.9,
-        #         linestyle="dashed",
-        #         color='gray',
-        #         label='Max',)
-
-        # Styling with larger fonts
-        ax.set_title(title, fontsize=18)
-        ax.set_xlabel("Time Step (x $10^3$)", fontsize=16, labelpad=10)
-        ax.set_ylabel("Average Reward", fontsize=16, labelpad=10)
-        ax.tick_params(axis="both", which="major", labelsize=14)
-        # Specific x-ticks and limits (0..50), representing thousands of steps
-
-        max_x = panel_max_x + 1 if panel_max_x is not None else 100
-        desired_ticks = [i for i in range(0, 210, 10)]
-        ticks_in_range = [t for t in desired_ticks if t <= max_x]
-        if ticks_in_range:
-            ax.set_xticks(ticks_in_range)
-            ax.set_xlim(0, ticks_in_range[-1])
-        # Minimal frame: hide top and right spines
+        ax.set_title(title, fontsize=26)
+        ax.set_xlabel("Time Step (x $10^3$)", fontsize=26)
+        ax.set_ylabel("Average Reward", fontsize=26)
+        if x is not None:
+            x_ticks = np.linspace(start=x[0], stop=x[-1], num=5)
+            ax.set_xticks(x_ticks)
+            ax.set_xticklabels([f"{int(round(t))}" for t in x_ticks])
+            ax.set_xlim(0, x_ticks[-1])
+        yticks = [0.0, 0.01, 0.02, 0.03, 0.04, 0.05]
+        ax.set_yticks(yticks)
+        ax.set_ylim(0, 0.05)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
+        ax.tick_params(axis="both", which="major", labelsize=26)
+        ax.tick_params(axis="both", which="minor", labelsize=24)
+        ax.grid(False)
 
-    fig, ax = plt.subplots(figsize=(18, 6))
+    fig, ax = plt.subplots(figsize=(8, 6))
     _draw_panel(ax, df, label)
-
-    ax.set_ylim(ax.get_ylim()[0], 0.05)
 
     handles, labels = ax.get_legend_handles_labels()
     if handles and labels:
         ax.legend(
             title="Network Size",
-            fontsize=12,
-            title_fontsize=14,
+            fontsize=18,
+            title_fontsize=18,
             loc="upper left",
             frameon=False,
         )
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    fig.tight_layout(pad=1.5)
-    fig.savefig(output_path, dpi=150, bbox_inches="tight")
-    png_path = output_path.replace(".pdf", ".png")
+    fig.savefig(_to_pdf_path(output_path), dpi=150, bbox_inches="tight")
+    png_path = _to_pdf_path(output_path).replace(".pdf", ".png")
+    fig.savefig(png_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _sorted_capacities(df: pd.DataFrame) -> List[Tuple[int, int]]:
+    """Return unique (depth, width) pairs ordered by total units (depth * width), then depth."""
+    pairs = (
+        df[["depth", "width"]]
+        .drop_duplicates()
+        .itertuples(index=False, name=None)
+    )
+    return sorted(((int(d), int(w)) for d, w in pairs), key=lambda dw: (dw[0] * dw[1], dw[0]))
+
+
+def _externalizing_capacities(
+    pathless_df: pd.DataFrame,
+    path_df: pd.DataFrame,
+    metric: str,
+    dot_metric: str,
+) -> set[Tuple[int, int]]:
+    """Return the set of (depth, width) capacities that pass the externalization verdict.
+
+    Capacities are ordered by total units (depth * width). Row r passes iff:
+      (C1) col r+1 is significant (rounded p <= 0.05), and
+      (C2) every col in 0..r is significant.
+    """
+    capacities = _sorted_capacities(pathless_df)
+
+    def _best_seeds(df: pd.DataFrame, d: int, w: int) -> Optional[np.ndarray]:
+        sub = df[(df["depth"] == d) & (df["width"] == w)]
+        if sub.empty:
+            return None
+        best_idx = sub[metric].idxmax()
+        return np.array(sub.loc[best_idx, dot_metric])
+
+    n = len(capacities)
+    sig = np.zeros((n, n), dtype=bool)
+    for r, (d_p, w_p) in enumerate(capacities):
+        data_p = _best_seeds(path_df, d_p, w_p)
+        for c, (d_n, w_n) in enumerate(capacities):
+            data_n = _best_seeds(pathless_df, d_n, w_n)
+            if data_p is None or data_n is None:
+                continue
+            _, p_val = stats.ttest_ind(data_n, data_p, equal_var=True, alternative="less")
+            sig[r, c] = round(float(p_val), 2) <= 0.05
+
+    passing: set[Tuple[int, int]] = set()
+    for r, cap in enumerate(capacities):
+        if (r + 1 < n) and bool(sig[r, r + 1]) and bool(sig[r, : r + 1].all()):
+            passing.add(cap)
+    return passing
+
+
+def _plot_externalization_curves(
+    pathless_df: pd.DataFrame,
+    path_df: pd.DataFrame,
+    pathless_label: str,
+    path_label: str,
+    metric: str,
+    dot_metric: str,
+    error_metric: str,
+    title: str,
+    xlabel: str,
+    ylabel: str,
+    output_path: str,
+) -> None:
+    """Plot artifactual vs artifactless DQN mean performance curves with the
+    same-capacity significant externalization region shaded between them."""
+    if pathless_df.empty or path_df.empty:
+        return
+
+    capacities = _sorted_capacities(pathless_df)
+    path_caps = set(_sorted_capacities(path_df))
+    common = [c for c in capacities if c in path_caps]
+    if not common:
+        return
+
+    def _best_row(df: pd.DataFrame, d: int, w: int) -> pd.Series:
+        sub = df[(df["depth"] == d) & (df["width"] == w)]
+        return sub.loc[sub[metric].idxmax()]
+
+    x = np.arange(len(common), dtype=float)
+    y_pathless = np.array([float(_best_row(pathless_df, d, w)[metric]) for d, w in common])
+    y_path = np.array([float(_best_row(path_df, d, w)[metric]) for d, w in common])
+
+    same_cap_sig = np.zeros(len(common), dtype=bool)
+    for i, (d, w) in enumerate(common):
+        data_n = np.array(_best_row(pathless_df, d, w)[dot_metric])
+        data_p = np.array(_best_row(path_df, d, w)[dot_metric])
+        _, p_val = stats.ttest_ind(data_n, data_p, equal_var=True, alternative="less")
+        same_cap_sig[i] = round(float(p_val), 2) <= 0.05
+
+    fig, ax = plt.subplots(figsize=(8, 6))
+    pathless_color = _get_path_type_color(pathless_label)
+    path_color = _get_path_type_color(path_label)
+
+    ax.fill_between(
+        x,
+        y_pathless,
+        y_path,
+        where=same_cap_sig,
+        color="#9b8fbf",
+        alpha=0.4,
+        linewidth=0,
+        label="Externalizes\nMemory",
+    )
+    ax.plot(
+        x,
+        y_pathless,
+        marker="o",
+        linewidth=1.8,
+        color=pathless_color,
+        label=pathless_label,
+    )
+    ax.plot(
+        x,
+        y_path,
+        marker="o",
+        linewidth=1.8,
+        color=path_color,
+        label=path_label,
+    )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"{d}x{w}\n({d * w})" for d, w in common])
+    ax.set_xlabel(xlabel, fontsize=22)
+    ax.set_ylabel(ylabel, fontsize=22)
+    if title:
+        ax.set_title(title, fontsize=24)
+    ax.tick_params(axis="both", which="major", labelsize=18)
+
+    yticks = np.linspace(0, 6000, 5)
+    ax.set_yticks(yticks)
+    ax.set_yticklabels([int(t) for t in yticks])
+    ax.set_ylim(0, 6000)
+    _strip_axes(ax)
+
+    ax.legend(
+        fontsize=18,
+        loc="lower right",
+        frameon=False,
+    )
+
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(_to_pdf_path(output_path), dpi=150, bbox_inches="tight")
+    png_path = _to_pdf_path(output_path).replace(".pdf", ".png")
     fig.savefig(png_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
@@ -489,54 +631,26 @@ def _plot_pvals(
     show_error_bars: bool = True,
     capsize: float = 3.0,
     path_label: str = "Path Visible",
-    pathless_label: str = "No Path",
+    pathless_label: str = "Artifactless",
     pathless_color: str = "#d62728",
     path_color: str = "#1f77b4",
     show_sample_dots: bool = True,
     sample_dot_size: float = 18.0,
     sample_dot_alpha: float = 0.75,
+    mask_lower_triangle: bool = False,
 ) -> None:
-    def series_to_list(series):
-        return series.tolist()
-
-    pathless_idx = pathless_df.groupby(
-        ["depth", "width", "optimal_path"]
-    )[metric].idxmax()
-    pathless_best_rows = pathless_df.loc[pathless_idx]
-    pathless_info = pathless_best_rows.groupby(
-        ["depth", "width", "optimal_path"]
-    ).agg(
-        mean=(metric, np.mean),
-        sem=((f"{error_metric}", "first")),
-        count=(metric, "count"),
-        max=(metric, np.max),
-        data=(metric, series_to_list),
-    )
-    pathless_info = pathless_info.reset_index()
-    pathless_info = pathless_info.sort_values(
-        ["depth", "width", "optimal_path"]
-    )
-
-    capacities = (
-        pathless_info[["depth", "width"]]
-        .drop_duplicates()
-        .sort_values(["depth", "width"])
-        .itertuples(index=False, name=None)
-    )
-    capacities = list(capacities)
-    labels = [f"{d}x{w}" for d, w in capacities]
+    capacities = _sorted_capacities(pathless_df)
 
     def _best_lr_seed_values(
         sub_df: pd.DataFrame,
     ) -> Optional[np.ndarray]:
         if sub_df.empty:
             return None
-        tmp = sub_df.copy()
-        best_idx = tmp[metric].idxmax()
+        best_idx = sub_df[metric].idxmax()
         candidate = sub_df.loc[best_idx, dot_metric]
         return np.array(candidate)
 
-    p_values = {}
+    p_values: Dict[str, Dict[str, float]] = {}
     for d_i, w_i in capacities:
         size_i = f"{d_i}x{w_i}"
         df_sub_i = pathless_df[
@@ -564,20 +678,24 @@ def _plot_pvals(
     p_values_df = pd.DataFrame(p_values)
     print(p_values_df)
 
-    mask = np.zeros_like(p_values_df.values, dtype=bool)
-    size_labels = list(p_values_df.index)
-
-    for i, size_i in enumerate(size_labels):
-        for j, size_j in enumerate(size_labels):
-            d_i, w_i = map(int, size_i.split("x"))
-            d_j, w_j = map(int, size_j.split("x"))
-            total_size_i = d_i * w_i
-            total_size_j = d_j * w_j
-            if total_size_i > total_size_j:
-                mask[i, j] = True
+    mask = None
+    if mask_lower_triangle:
+        mask = np.zeros_like(p_values_df.values, dtype=bool)
+        size_labels = list(p_values_df.index)
+        for i, size_i in enumerate(size_labels):
+            for j, size_j in enumerate(size_labels):
+                d_i, w_i = map(int, size_i.split("x"))
+                d_j, w_j = map(int, size_j.split("x"))
+                if d_i * w_i > d_j * w_j:
+                    mask[i, j] = True
 
     custom_cmap = ListedColormap(["gray", "green"])
-    color_matrix = (p_values_df <= 0.05).astype(int)
+    sig = np.round(p_values_df.values, 2) <= 0.05
+    color_matrix = pd.DataFrame(
+        sig.astype(int),
+        index=p_values_df.index,
+        columns=p_values_df.columns,
+    )
 
     fig = plt.figure(figsize=(6, 8))
     ax = sns.heatmap(
@@ -592,6 +710,30 @@ def _plot_pvals(
         annot_kws={"size": 16},
     )
     ax.tick_params(axis="both", labelsize=16)
+
+    if not mask_lower_triangle:
+        n_rows = sig.shape[0]
+        for r in range(n_rows):
+            cond1 = (r + 1 < n_rows) and bool(sig[r, r + 1])
+            cond2 = bool(sig[r, : r + 1].all())
+            if not (cond1 and cond2):
+                continue
+            for c in range(r + 1, n_rows):
+                if not sig[r, c]:
+                    break
+                inset = 0.06
+                ax.add_patch(
+                    Rectangle(
+                        (c + inset, r + inset),
+                        1 - 2 * inset,
+                        1 - 2 * inset,
+                        fill=False,
+                        edgecolor="black",
+                        linewidth=1.5,
+                        zorder=10,
+                    )
+                )
+
     plt.gca().grid(False)
 
     legend_elements = [
@@ -614,7 +756,7 @@ def _plot_pvals(
 
     ax.set_title(
         f"P-values for the Null Hypothesis\n"
-        f"No Path $\\geq$ {path_label}",
+        f"{pathless_label} $\\geq$ {path_label}",
         fontsize=26,
         pad=100,
     )
@@ -626,9 +768,9 @@ def _plot_pvals(
     )
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    fig.savefig(output_path, dpi=150)
-    png_path = output_path.replace(".pdf", ".png")
-    fig.savefig(png_path, dpi=150)
+    fig.savefig(_to_pdf_path(output_path), dpi=150, bbox_inches="tight")
+    png_path = _to_pdf_path(output_path).replace(".pdf", ".png")
+    fig.savefig(png_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -675,38 +817,35 @@ def _plot_total_reward_by_capacity(
 
     fig = None
     ax = None
+    num_bars = len(paths)
+    bar_width = 0.38
+    group_gap = 0.3 * num_bars if num_bars > 2 else 0.15
 
-    # Per (depth,width,optimal_path) stats across learning rates
+    # Per (depth,width) stats across learning rates
     for i, (path_label, df) in enumerate(paths):
+        color = _get_path_type_color(path_label)
         idx = df.groupby(["depth", "width"])[metric].idxmax()
         best_rows = df.loc[idx]
-        stats = best_rows.groupby(["depth", "width"]).agg(
+        agg_stats = best_rows.groupby(["depth", "width"]).agg(
             mean=(metric, np.mean),
             sem=((f"{error_metric}", "first")),
             count=(metric, "count"),
             max=(metric, np.max),
         )
-        stats = stats.reset_index()
-        stats = stats.sort_values(["depth", "width"])  # type: ignore[call-arg]
+        agg_stats = agg_stats.reset_index()
+        agg_stats = agg_stats.sort_values(["depth", "width"])  # type: ignore[call-arg]
 
-        # Consistent capacity ordering
-        capacities = (
-            stats[["depth", "width"]]
-            .drop_duplicates()
-            .sort_values(["depth", "width"])  # type: ignore
-            .itertuples(index=False, name=None)
-        )
-        capacities = list(capacities)
-        labels = [f"{d}x{w}" for d, w in capacities]
+        capacities = _sorted_capacities(agg_stats)
+        labels = [f"{d}x{w}\n({d * w})" for d, w in capacities]
 
         value_col = "max"
-        value_pivot = stats.pivot_table(
+        value_pivot = agg_stats.pivot_table(
             index=["depth", "width"],
             values=value_col,
             aggfunc="first",
         )
         sem_pivot = (
-            stats.pivot_table(
+            agg_stats.pivot_table(
                 index=["depth", "width"],
                 values="sem",
                 aggfunc="first",
@@ -716,340 +855,425 @@ def _plot_total_reward_by_capacity(
         )
 
         y = [_get(value_pivot, d, w, value_col) for d, w in capacities]
-
-        # Error bars (std across LRs)
         yerr = (
-            [
-                _get(
-                    sem_pivot,
-                    d,
-                    w,
-                    "sem",
-                )
-                for d, w in capacities
-            ]
+            [_get(sem_pivot, d, w, "sem") for d, w in capacities]
             if show_error_bars
             else None
         )
 
-        fig_width = max(8, 0.7 * len(labels))
         if i == 0:
-            fig, ax = plt.subplots(figsize=(fig_width, 4.5))
+            fig, ax = plt.subplots(figsize=(16, 6))
 
-        x = np.arange(len(labels))
-        bar_width = 0.38
-        group_gap = 1.8  # extra horizontal gap between label groups
         x = np.arange(len(labels)) * (1.0 + group_gap)
-        # fig_width = max(8, 0.7 * len(labels) * (1.0 + group_gap))
-
         offset = (i - (len(paths) - 1) / 2) * bar_width
         ax.bar(
             x + offset,
             y,
             width=bar_width,
-            color=colors[i],
+            color=color,
             label=path_label,
             yerr=yerr,
             capsize=capsize if show_error_bars else 0.0,
-            error_kw=(
-                dict(ecolor="black", elinewidth=1, alpha=0.7)
-                if show_error_bars
-                else None
-            ),
         )
-    # Bar heights
-    # y_pathless = [_get(value_pivot, d, w, False) for d, w in capacities]
-    # y_path = [_get(value_pivot, d, w, True) for d, w in capacities]
 
-    # Error bars (std across LRs)
-    # yerr_pathless = (
-    #     [_get(sem_pivot, d, w, False) for d, w in capacities]
-    #     if show_error_bars
-    #     else None
-    # )
-    # yerr_path = (
-    #     [_get(sem_pivot, d, w, True) for d, w in capacities]
-    #     if show_error_bars
-    #     else None
-    # )
-
-    # No Path (left), Path (right)
-    # ax.bar(
-    #     x - bar_width / 2,
-    #     y_pathless,
-    #     width=bar_width,
-    #     color=pathless_color,
-    #     label=pathless_label,
-    #     yerr=yerr_pathless,
-    #     capsize=capsize if show_error_bars else 0.0,
-    #     error_kw=(
-    #         dict(ecolor="black", elinewidth=1, alpha=0.7) if show_error_bars else None
-    #     ),
-    # )
-    # ax.bar(
-    #     x + bar_width / 2,
-    #     y_path,
-    #     width=bar_width,
-    #     color=path_color,
-    #     label=path_label,
-    #     yerr=yerr_path,
-    #     capsize=capsize if show_error_bars else 0.0,
-    #     error_kw=(
-    #         dict(ecolor="black", elinewidth=1, alpha=0.7) if show_error_bars else None
-    #     ),
-    # )
-
-    # Overlay per-seed dots at the best LR per group, if a per-seed dot_metric is provided.
-    # Fallback: if dot_metric is None or missing/invalid, draw one dot per LR (previous behavior).
     zorder = 1
-    max_vals = [0] * len(paths)
     if show_sample_dots:
-        rng = np.random.default_rng(0)
 
         def _best_lr_seed_values(sub_df: pd.DataFrame) -> Optional[np.ndarray]:
             if sub_df.empty:
                 return None
-            # Choose best LR by argmax of the plotting metric
-            tmp = sub_df.copy()
-            best_idx = tmp[metric].idxmax()
+            best_idx = sub_df[metric].idxmax()
             candidate = sub_df.loc[best_idx, dot_metric]
             return np.array(candidate)
 
         x = np.arange(len(labels)) * (1.0 + group_gap)
         for idx_cap, (d_val, w_val) in enumerate(capacities):
             for i, (path_label, df) in enumerate(paths):
-                # Pathless (left bar)
+                color = _get_path_type_color(path_label)
                 sub = df[(df["depth"] == d_val) & (df["width"] == w_val)]
                 vals = _best_lr_seed_values(sub)
-
-                # print(f'Pathless {d_val}x{w_val}')
-                # df_describe = pd.DataFrame(left_vals)
-                # print(df_describe.describe())
-                if not sub.empty:
-                    max_vals[i] = np.max(np.append(vals, [max_vals[i]]))
-                    if vals is None:
-                        # If no per-seed and no best value, fallback to all LR values as dots
-                        vals_fallback = pd.to_numeric(
-                            sub[metric], errors="coerce"
-                        ).to_numpy()
-                        left_vals = vals_fallback if vals_fallback.size > 0 else None
-                    if vals is not None and vals.size > 0:
-                        offset = (i - (len(paths) - 1) / 2) * bar_width
-                        xs = [x[idx_cap] + offset] * vals.size
-                        ax.scatter(
-                            xs,
-                            vals,
-                            s=sample_dot_size,
-                            color=colors[i],
-                            edgecolors="white",
-                            linewidths=0.4,
-                            alpha=sample_dot_alpha,
-                            zorder=zorder,
-                        )
-
-            # # Path (right bar)
-            # sub_right = df[
-            #     (df["depth"] == d_val)
-            #     & (df["width"] == w_val)
-            #     & (df["optimal_path"] == True)  # noqa: E712
-            # ]
-            # right_vals = _best_lr_seed_values(sub_right)
-
-            # # print(f'Path {d_val}x{w_val}')
-            # # df_describe = pd.DataFrame(right_vals)
-            # # print(df_describe.describe())
-
-            # max_path = np.max(np.append(right_vals, [max_path]))
-            # if right_vals is None:
-            #     vals_fallback = (
-            #         pd.to_numeric(sub_right[metric], errors="coerce")
-            #         .dropna()
-            #         .to_numpy()
-            #     )
-            #     right_vals = vals_fallback if vals_fallback.size > 0 else None
-            # if right_vals is not None and right_vals.size > 0:
-            #     xs_right = (
-            #         x[idx_cap]
-            #         + bar_width / 2
-            #         + rng.uniform(-sample_jitter, sample_jitter, size=right_vals.size)
-            #     )
-            #     ax.scatter(
-            #         xs_right,
-            #         right_vals,
-            #         s=sample_dot_size,
-            #         color=path_color,
-            #         edgecolors="white",
-            #         linewidths=0.4,
-            #         alpha=sample_dot_alpha,
-            #         zorder=zorder,
-            #     )
+                if not sub.empty and vals is not None and vals.size > 0:
+                    offset = (i - (len(paths) - 1) / 2) * bar_width
+                    xs = [x[idx_cap] + offset] * vals.size
+                    ax.scatter(
+                        xs,
+                        vals,
+                        s=sample_dot_size,
+                        color=color,
+                        edgecolors="white",
+                        linewidths=0.4,
+                        alpha=sample_dot_alpha,
+                        zorder=zorder,
+                    )
 
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=45, ha="right")
-    ax.set_xlabel(xlabel, fontsize=14)
-    ax.set_ylabel(ylabel, fontsize=14)
-    ax.set_title(title, fontsize=16)
-    ax.tick_params(axis="both", which="major", labelsize=12)
+    ax.set_xticklabels(labels)
+    ax.tick_params(axis="both", which="major", labelsize=26)
+    ax.tick_params(axis="both", which="minor", labelsize=24)
+    ax.set_xlabel(xlabel, fontsize=26)
+    yticks = np.linspace(0, 6000, 5)
+    ax.set_yticks(yticks)
+    ax.set_yticklabels([f"{t:.1f}" for t in yticks])
+    ax.set_ylim(0, 6000)
+    ax.set_ylabel(ylabel, fontsize=26)
+    if title:
+        ax.set_title(title, fontsize=26)
     ax.grid(False)
-    ax.legend(loc="upper left", frameon=False, fontsize=12)
 
-    # Ensure the y-axis upper limit ends at the next major tick above data max
-    try:
-
-        def _series_upper_max(y_vals, y_errs):
-            y_arr = np.asarray(y_vals, dtype=float)
-            if y_errs is None:
-                err_arr = np.zeros_like(y_arr)
-            else:
-                err_arr = np.asarray(y_errs, dtype=float)
-                # Treat non-finite errors as zero to avoid shrinking the max
-                err_arr[~np.isfinite(err_arr)] = 0.0
-            # Ignore non-finite y values
-            y_arr[~np.isfinite(y_arr)] = np.nan
-            upper = y_arr + np.where(np.isfinite(y_arr), err_arr, 0.0)
-            return np.nanmax(upper) if np.any(np.isfinite(upper)) else np.nan
-
-        ymax_data = np.max(max_vals)
-
-        # ymax_data = np.nanmax(
-        #     [
-        #         _series_upper_max(y_pathless, yerr_pathless),
-        #         _series_upper_max(y_path, yerr_path),
-        #     ]
-        # )
-
-        ticks = ax.get_yticks()
-        if len(ticks) >= 2 and np.isfinite(ymax_data):
-            # Find the first tick strictly greater than the data max
-            higher_ticks = [t for t in ticks if t > ymax_data + 1e-12]
-            if higher_ticks:
-                new_top = higher_ticks[0]
-            else:
-                # Extend by one tick step if no higher tick is present
-                steps = np.diff(ticks)
-                # Use median positive step to be robust to irregular spacing
-                pos_steps = steps[steps > 0]
-                step = np.median(pos_steps) if pos_steps.size > 0 else steps[-1]
-                new_top = ticks[-1] + step
-            bottom, _ = ax.get_ylim()
-            # ax.set_ylim(bottom, new_top)
-            ax.set_ylim(bottom, 7000)
-    except (ValueError, TypeError, RuntimeError, FloatingPointError):
-        # If anything goes wrong, fall back silently to default autoscaling
-        pass
+    handles, labels_leg = ax.get_legend_handles_labels()
+    if len(paths) > 2:
+        midpoint = len(labels_leg) // 2
+        legend1 = ax.legend(
+            handles[:midpoint],
+            labels_leg[:midpoint],
+            loc="upper left",
+            fontsize=22,
+            ncols=1,
+            bbox_to_anchor=(0.0, 1.05),
+            frameon=False,
+        )
+        ax.legend(
+            handles[midpoint:],
+            labels_leg[midpoint:],
+            loc="upper left",
+            fontsize=22,
+            ncols=1,
+            bbox_to_anchor=(0.45, 1.05),
+            frameon=False,
+        )
+        ax.add_artist(legend1)
+    else:
+        ax.legend(
+            handles,
+            labels_leg,
+            loc="upper left",
+            fontsize=22,
+            ncols=2,
+            bbox_to_anchor=(0.0, 1.05),
+            frameon=False,
+        )
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    fig.tight_layout(pad=1.5)
-    fig.savefig(output_path, dpi=150, bbox_inches="tight")
-    png_path = output_path.replace(".pdf", ".png")
+    fig.tight_layout()
+    fig.savefig(_to_pdf_path(output_path), dpi=150, bbox_inches="tight")
+    png_path = _to_pdf_path(output_path).replace(".pdf", ".png")
     fig.savefig(png_path, dpi=150, bbox_inches="tight")
-    # plt.show()
     plt.close(fig)
 
 
-if __name__ == "__main__":
-    outdir = "deep_plots_extra_seeds"
-    misleading_path = "/Users/frasermince/Programming/hidden_llava/current_processed/full_run_deep_parquet_mar_25/full_run_deep_parquet_mar_25_path_mode_MISLEADING_PATH_aggregation_progress.jsonl"
-    none = "/Users/frasermince/Programming/hidden_llava/current_processed/full_run_deep_parquet_mar_25/full_run_deep_parquet_mar_25_path_mode_NONE_aggregation_progress.jsonl"
-    optimal_path = "/Users/frasermince/Programming/hidden_llava/current_processed/full_run_deep_parquet_mar_25/full_run_deep_parquet_mar_25_path_mode_SHORTEST_PATH_aggregation_progress.jsonl"
-    # visited_cells = "/Users/frasermince/Programming/hidden_llava/current_processed/full_run_deep_parquet_mar_25/full_run_deep_parquet_mar_25_path_mode_VISITED_CELLS_aggregation_progress.jsonl"
-    suboptimal_path = "/Users/frasermince/Programming/hidden_llava/current_processed/full_run_deep_parquet_mar_25/full_run_deep_parquet_mar_25_path_mode_SUBOPTIMAL_PATH_aggregation_progress.jsonl"
-    random_path = "/Users/frasermince/Programming/hidden_llava/current_processed/full_run_deep_parquet_mar_25/full_run_deep_parquet_mar_25_path_mode_RANDOM_PATH_aggregation_progress.jsonl"
-    landmarks = "/Users/frasermince/Programming/hidden_llava/current_processed/full_run_deep_parquet_mar_25/full_run_deep_parquet_mar_25_path_mode_LANDMARKS_aggregation_progress.jsonl"
-    misleading_path_df = load_results(misleading_path)
-    none_df = load_results(none)
-    optimal_path_df = load_results(optimal_path)
-    # visited_cells_df = load_results(visited_cells)
-    suboptimal_path_df = load_results(suboptimal_path)
-    random_path_df = load_results(random_path)
-    landmarks_df = load_results(landmarks)
+def _generate_latex_table(
+    pathless_df: pd.DataFrame,
+    path_experiments: List[Tuple[str, pd.DataFrame]],
+    metric: str,
+    error_metric: str,
+    output_path: str,
+    pathless_label: str = "No Path",
+    decimal_places: int = 2,
+) -> None:
+    """Generate a standalone LaTeX table of DQN Total Reward (Mean +- SEM) by depth x width."""
+    depths = sorted(pathless_df["depth"].unique())
+    widths = sorted(pathless_df["width"].unique())
 
-    parser = argparse.ArgumentParser()
-    shared_colors = _build_pair_color_map(none_df)
-    just_misleading_path = [("Misleading Path", misleading_path_df)]
-    just_none = [("No Path", none_df)]
-    just_optimal_path = [("Optimal Path", optimal_path_df)]
-    # just_visited_cells = [("Non Stationary Path", visited_cells_df)]
-    just_suboptimal_path = [("Suboptimal Path", suboptimal_path_df)]
-    just_random_path = [("Random Path", random_path_df)]
-    just_landmarks = [("Landmarks", landmarks_df)]
-    for paths in [
-        just_misleading_path,
-        just_none,
-        just_optimal_path,
-        # just_visited_cells,
-        just_suboptimal_path,
-        just_random_path,
-        just_landmarks,
-    ]:
-        _plot_best_avg_reward_curves(
-            label=paths[0][0],
-            df=paths[0][1],
-            shared_colors=shared_colors,
-            output_path=os.path.join(
-                outdir,
-                f"average_reward_{paths[0][0]}.pdf",
-            ),
-        )
+    def _best_map(df: pd.DataFrame) -> Dict[Tuple[int, int], Tuple[float, float]]:
+        idx = df.groupby(["depth", "width"])[metric].idxmax()
+        best = df.loc[idx]
+        return {
+            (int(r["depth"]), int(r["width"])): (float(r[metric]), float(r[error_metric]))
+            for _, r in best.iterrows()
+        }
 
-        _plot_step_size_sweep(
-            paths=paths,
-            ylabel="Total Reward",
-            shared_colors=shared_colors,
-            output_path=os.path.join(
-                outdir,
-                f"sweeps_{paths[0][0]}.pdf",
-            ),
-        )
-
-    paths = [
-        ("No Path", none_df),
-        ("Random Path", random_path_df),
-        ("Landmarks", landmarks_df),
-        ("Misleading Path", misleading_path_df),
-        ("Suboptimal Path", suboptimal_path_df),
-        ("Optimal Path", optimal_path_df),
+    all_rows: List[Tuple[str, Dict[Tuple[int, int], Tuple[float, float]], set[Tuple[int, int]]]] = [
+        (pathless_label, _best_map(pathless_df), set())
     ]
+    for label, df in path_experiments:
+        passing = _externalizing_capacities(pathless_df, df, metric, "per_seed_aucs")
+        all_rows.append((label, _best_map(df), passing))
+
+    num_w = len(widths)
+    col_format = "lc" + "c" * num_w
+    header_w = " & ".join([f"\\textbf{{{w}}}" for w in widths])
+    lines = [
+        "\\documentclass{standalone}",
+        "\\usepackage{booktabs}",
+        "\\usepackage{amsmath}",
+        "\\usepackage{amssymb}",
+        "\\usepackage{multirow}",
+        "\\usepackage[T1]{fontenc}",
+        "\\pagestyle{empty}",
+        "",
+        "\\begin{document}",
+        "\\large",
+        "",
+        f"\\begin{{tabular}}{{{col_format}}}",
+        "\\toprule",
+        f"\\textbf{{Setting}} & \\textbf{{Depth}} & \\multicolumn{{{num_w}}}{{c}}{{\\textbf{{Width}}}} \\\\",
+        f"\\cmidrule(lr){{3-{num_w + 2}}}",
+        f" &  & {header_w} \\\\",
+        "\\midrule",
+    ]
+    for idx_row, (label, data_map, passing) in enumerate(all_rows):
+        if idx_row > 0:
+            lines.append("\\midrule")
+        for d_idx, d in enumerate(depths):
+            prefix = f"\\multirow{{{len(depths)}}}{{*}}{{{label}}}" if d_idx == 0 else ""
+            cells = []
+            for w in widths:
+                if (d, w) in data_map:
+                    m, s = data_map[(d, w)]
+                    if (d, w) in passing:
+                        cells.append(f"\\textbf{{{m:.{decimal_places}f} $\\pm$ {s:.{decimal_places}f}}}")
+                    else:
+                        cells.append(f"${m:.{decimal_places}f} \\pm {s:.{decimal_places}f}$")
+                else:
+                    cells.append("N/A")
+            lines.append(f"{prefix} & {d} & " + " & ".join(cells) + " \\\\")
+    lines += [
+        "\\bottomrule",
+        "\\end{tabular}",
+        "",
+        "\\end{document}",
+    ]
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"Wrote LaTeX table to: {output_path}")
+
+
+def _resolve_mode_file(directory: str, path_mode: str, candidates: List[str]) -> str:
+    for pattern in candidates:
+        candidate = os.path.join(directory, pattern.format(path_mode=path_mode))
+        if os.path.exists(candidate):
+            return candidate
+    raise FileNotFoundError(
+        f"Could not find file for path_mode={path_mode} in {directory}; tried {candidates}"
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate DQN paper figures.")
+    parser.add_argument(
+        "--confirmation-dir",
+        default="data/processed/deep_confirmation",
+        help="Directory containing DQN confirmation JSONL files.",
+    )
+    parser.add_argument(
+        "--sweep-dir",
+        default="data/processed/deep_sweeps",
+        help="Directory containing DQN step-size sweep JSON/JSONL files.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="deep_plots_final",
+        help="Root directory for generated plots.",
+    )
+    parser.add_argument(
+        "--baseline-label",
+        default="Artifactless",
+        help="Legend/axis label for the baseline condition (e.g. 'Artifactless' or 'No Path').",
+    )
+    parser.add_argument(
+        "--mask-lower-triangle",
+        action="store_true",
+        help="Mask lower triangle of p-value heatmaps (legacy layout).",
+    )
+    args = parser.parse_args()
+
+    conf_patterns = [
+        "full_run_deep_parquet_apr_6_path_mode_{path_mode}_confirmation.jsonl",
+        "path_mode_{path_mode}_confirmation.jsonl",
+        "{path_mode}_confirmation.jsonl",
+    ]
+    sweep_patterns = [
+        "{path_mode}_aggregation_progress.jsonl",
+        "{path_mode}_results.json",
+        "full_run_deep_parquet_mar_25_path_mode_{path_mode}_aggregation_progress.jsonl",
+    ]
+
+    conf_dfs = {
+        mode: load_results(_resolve_mode_file(args.confirmation_dir, mode, conf_patterns))
+        for mode in [
+            "NONE",
+            "SHORTEST_PATH",
+            "SUBOPTIMAL_PATH",
+            "MISLEADING_PATH",
+            "RANDOM_PATH",
+            "LANDMARKS",
+        ]
+    }
+    sweep_dfs = {}
+    if args.sweep_dir and os.path.isdir(args.sweep_dir):
+        for mode in conf_dfs:
+            try:
+                sweep_dfs[mode] = load_results(
+                    _resolve_mode_file(args.sweep_dir, mode, sweep_patterns)
+                )
+            except FileNotFoundError:
+                pass
+
+    baseline = args.baseline_label
+    outdir = args.output_dir
+    EXP1 = os.path.join(outdir, "experiment_1")
+    EXP2 = os.path.join(outdir, "experiment_2")
+
+    shared_colors = _build_pair_color_map(conf_dfs["NONE"])
+    mode_to_label = {
+        "NONE": baseline,
+        "RANDOM_PATH": "Random Path",
+        "LANDMARKS": "Landmarks",
+        "MISLEADING_PATH": "Misleading Path",
+        "SUBOPTIMAL_PATH": "Suboptimal Path",
+        "SHORTEST_PATH": "Optimal Path",
+    }
+
+    # Experiment 1: baseline vs Optimal Path
     _plot_total_reward_by_capacity(
-        paths=paths,
+        paths=[
+            (baseline, conf_dfs["NONE"]),
+            ("Optimal Path", conf_dfs["SHORTEST_PATH"]),
+        ],
+        metric="average_reward_area_under_curve",
+        dot_metric="per_seed_aucs",
+        error_metric="per_seed_auc_standard_error",
+        sample_dot_size=50,
+        capsize=5.0,
+        title="",
+        xlabel="Network Size",
+        ylabel="Total Reward",
+        output_path=os.path.join(EXP1, "total_reward", "total_reward_pathless_path.pdf"),
+        agg="max",
+        show_sample_dots=True,
+    )
+    for mode in ["NONE", "SHORTEST_PATH"]:
+        label = mode_to_label[mode]
+        _plot_best_avg_reward_curves(
+            label=label,
+            df=conf_dfs[mode],
+            shared_colors=shared_colors,
+            output_path=os.path.join(EXP1, "average_reward", f"average_reward_{_slug(label)}.pdf"),
+        )
+        if mode in sweep_dfs:
+            _plot_step_size_sweep(
+                paths=[(label, sweep_dfs[mode])],
+                ylabel="Total Reward",
+                shared_colors=shared_colors,
+                output_path=os.path.join(EXP1, "sweeps", f"sweeps_{_slug(label)}.pdf"),
+            )
+    _plot_externalization_curves(
+        pathless_df=conf_dfs["NONE"],
+        path_df=conf_dfs["SHORTEST_PATH"],
+        pathless_label=baseline,
+        path_label="Optimal Path",
+        metric="average_reward_area_under_curve",
+        dot_metric="per_seed_aucs",
+        error_metric="per_seed_auc_standard_error",
+        title="Optimal Path",
+        xlabel="Network Size",
+        ylabel="Total Reward",
+        output_path=os.path.join(EXP1, "externalization", "externalization_optimal_path.pdf"),
+    )
+    _plot_pvals(
+        pathless_df=conf_dfs["NONE"],
+        path_df=conf_dfs["SHORTEST_PATH"],
         metric="average_reward_area_under_curve",
         dot_metric="per_seed_aucs",
         error_metric="per_seed_auc_standard_error",
         title="",
         xlabel="Network Size",
         ylabel="Total Reward",
-        output_path=os.path.join(
-            outdir,
-            "total_reward.pdf",
-        ),
+        path_label="Optimal Path",
+        pathless_label=baseline,
+        output_path=os.path.join(EXP1, "pvals", "optimal_path_pvals.pdf"),
+        agg="max",
+        show_sample_dots=True,
+        mask_lower_triangle=args.mask_lower_triangle,
+    )
+
+    # Experiment 2: all 6 static settings
+    exp2_order = [
+        "NONE",
+        "RANDOM_PATH",
+        "LANDMARKS",
+        "MISLEADING_PATH",
+        "SUBOPTIMAL_PATH",
+        "SHORTEST_PATH",
+    ]
+    _plot_total_reward_by_capacity(
+        paths=[(mode_to_label[m], conf_dfs[m]) for m in exp2_order],
+        metric="average_reward_area_under_curve",
+        dot_metric="per_seed_aucs",
+        error_metric="per_seed_auc_standard_error",
+        sample_dot_size=50,
+        capsize=5.0,
+        title="",
+        xlabel="Network Size",
+        ylabel="Total Reward",
+        output_path=os.path.join(EXP2, "total_reward", "total_reward_all_paths.pdf"),
         agg="max",
         show_sample_dots=True,
     )
-
-    p_val_experiments = [
-        ("Optimal Path", optimal_path_df),
-        ("Suboptimal Path", suboptimal_path_df),
-        ("Misleading Path", misleading_path_df),
-        ("Random Path", random_path_df),
-        ("Landmarks", landmarks_df),
-    ]
-    for path_label, path_variant_df in p_val_experiments:
+    for mode in exp2_order:
+        label = mode_to_label[mode]
+        _plot_best_avg_reward_curves(
+            label=label,
+            df=conf_dfs[mode],
+            shared_colors=shared_colors,
+            output_path=os.path.join(EXP2, "average_reward", f"average_reward_{_slug(label)}.pdf"),
+        )
+        if mode in sweep_dfs:
+            _plot_step_size_sweep(
+                paths=[(label, sweep_dfs[mode])],
+                ylabel="Total Reward",
+                shared_colors=shared_colors,
+                output_path=os.path.join(EXP2, "sweeps", f"sweeps_{_slug(label)}.pdf"),
+            )
+    for mode in ["SHORTEST_PATH", "SUBOPTIMAL_PATH", "MISLEADING_PATH", "RANDOM_PATH", "LANDMARKS"]:
+        label = mode_to_label[mode]
+        _plot_externalization_curves(
+            pathless_df=conf_dfs["NONE"],
+            path_df=conf_dfs[mode],
+            pathless_label=baseline,
+            path_label=label,
+            metric="average_reward_area_under_curve",
+            dot_metric="per_seed_aucs",
+            error_metric="per_seed_auc_standard_error",
+            title=label,
+            xlabel="Network Size",
+            ylabel="Total Reward",
+            output_path=os.path.join(EXP2, "externalization", f"externalization_{_slug(label)}.pdf"),
+        )
         _plot_pvals(
-            pathless_df=none_df,
-            path_df=path_variant_df,
+            pathless_df=conf_dfs["NONE"],
+            path_df=conf_dfs[mode],
             metric="average_reward_area_under_curve",
             dot_metric="per_seed_aucs",
             error_metric="per_seed_auc_standard_error",
             title="",
             xlabel="Network Size",
             ylabel="Total Reward",
-            path_label=path_label,
-            output_path=os.path.join(
-                outdir,
-                f"{path_label}_pvals.pdf",
-            ),
+            path_label=label,
+            pathless_label=baseline,
+            output_path=os.path.join(EXP2, "pvals", f"{_slug(label)}_pvals.pdf"),
             agg="max",
             show_sample_dots=True,
+            mask_lower_triangle=args.mask_lower_triangle,
         )
+    _generate_latex_table(
+        pathless_df=conf_dfs["NONE"],
+        path_experiments=[
+            ("Optimal", conf_dfs["SHORTEST_PATH"]),
+            ("Suboptimal", conf_dfs["SUBOPTIMAL_PATH"]),
+            ("Misleading", conf_dfs["MISLEADING_PATH"]),
+            ("Random", conf_dfs["RANDOM_PATH"]),
+            ("Landmarks", conf_dfs["LANDMARKS"]),
+        ],
+        metric="average_reward_area_under_curve",
+        error_metric="per_seed_auc_standard_error",
+        output_path=os.path.join(EXP2, "tables", "all_paths_table.tex"),
+        pathless_label=baseline,
+    )
+
+
+if __name__ == "__main__":
+    main()
